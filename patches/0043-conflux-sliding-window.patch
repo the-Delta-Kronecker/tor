@@ -1,0 +1,791 @@
+From 47a82bcda5ce1667f2003fcd8a33b6b468e35447 Mon Sep 17 00:00:00 2001
+From: DeltaTor <deltator@example.com>
+Date: Sat, 28 Nov 2026 03:10:09 +0330
+Subject: [PATCH] conflux: measure throughput over a sliding window in every
+ measured mode
+
+Replace the two different measurement schemes (the active-time-normalized rolling
+window and the cumulative warm-up) with one sliding window used by every
+measured-throughput policy (ConfluxSetSelection 4, 5 and 6).
+
+A set's estimate is now simply the bytes it delivered in the last
+ConfluxProbeInterval seconds divided by the length of that window, so a set that
+stops receiving traffic fades out of the window instead of being remembered, and
+a set that is doing well now is ranked by what it is doing now. ConfluxProbeInterval
+is therefore the window length and ConfluxProbeWarmupInterval is only its
+refresh granularity: the window is split into buckets of that length and the sum
+is recomputed as traffic arrives (one bucket covering the whole window when the
+warm-up interval is 0). ConfluxProbeMinBytes keeps its role: a window with fewer
+bytes than it counts as 0 B/s, which in mode 4 still gets the set its floor share
+of streams.
+
+This makes the hybrid policy simpler too. Phase 1 (weighted) lasts until every
+candidate's window covers a full ConfluxProbeInterval, tracked by a per-set
+"window full" flag instead of "measured once"; phase 2 is unchanged.
+
+The active-time bookkeeping is removed: the data path only accumulates
+bytes_recv again, and conflux_note_recv_activity() and its timestamps are gone.
+The per-set ring is allocated lazily the first time a set is measured and freed
+with the set.
+
+The window lines now report the bytes in the window, its length and whether it
+is full; the summary line no longer has the trusted/decayed counters, which no
+longer exist.
+---
+ doc/DELTATOR-CHANGES.md        |   8 +-
+ doc/man/tor.1.txt              |  76 ++++----
+ src/app/config/config.c        |   4 +-
+ src/app/config/or_options_st.h |  31 ++--
+ src/core/or/circuituse.c       |   6 -
+ src/core/or/conflux_params.c   |   9 +-
+ src/core/or/conflux_params.h   |  15 +-
+ src/core/or/conflux_pool.c     | 307 ++++++++++++++-------------------
+ src/core/or/conflux_pool.h     |   6 -
+ src/core/or/conflux_st.h       |  47 ++---
+ 10 files changed, 218 insertions(+), 291 deletions(-)
+
+diff --git a/doc/DELTATOR-CHANGES.md b/doc/DELTATOR-CHANGES.md
+index 67b4e24..bbeb81b 100644
+--- a/doc/DELTATOR-CHANGES.md
++++ b/doc/DELTATOR-CHANGES.md
+@@ -14,12 +14,12 @@ All options are validated in `src/app/config/config.c` and documented in
+ | `ConfluxNumSets` | 0-32 | Sets kept alive; overrides consensus `cfx_max_prebuilt_set`/`cfx_max_linked_set` |
+ | `ConfluxNumLegs` | 0-16 | Legs built per set; overrides consensus `cfx_num_legs_set` |
+ | `ConfluxNumLinkedSets` | 0-32 | Ceiling on *linked* sets; binds only when below `ConfluxNumSets` |
+-| `ConfluxSetSelection` | 0-6 | Set pick policy for new streams: first / round-robin / least-streams / fastest / measured-throughput / measured-throughput-fastest (every new stream to the fastest measured set) / hybrid (measured-throughput until every set is measured once, then fastest only) |
++| `ConfluxSetSelection` | 0-6 | Set pick policy for new streams: first / round-robin / least-streams / fastest / measured-throughput / measured-throughput-fastest (every new stream to the fastest measured set) / hybrid (measured-throughput until every set's window is full, then fastest only) |
+ | `ConfluxSetRttMax` | >= 0 ms | Skip sets whose best-leg RTT is at/above this (never empties the candidate list) |
+ | `ConfluxSetRttPct` | 0-100 % | Restrict new streams to the best N% of sets by RTT (keeps at least one set) |
+-| `ConfluxProbeInterval` | 0-3600 s | Measurement window for `ConfluxSetSelection 4`, `5` and `6`; every window all sets' real download throughput is re-estimated over the time each set actually moved bytes (0 = 30 s) |
+-| `ConfluxProbeMinBytes` | >= 0 bytes | Minimum delivered bytes per window before a set's throughput estimate is trusted (0 = 32768) |
+-| `ConfluxProbeWarmupInterval` | 0-3600 s | Early re-measurement interval for `ConfluxSetSelection 4`, `5` and `6`: while a set's first `ConfluxProbeInterval` is still running, refresh its estimate (from cumulative bytes/active time since the window opened) at most this often, so selection adapts before the first full window (0 = off) |
++| `ConfluxProbeInterval` | 0-3600 s | Length of the sliding measurement window for `ConfluxSetSelection 4`, `5` and `6`: a set's throughput is the bytes it delivered in the last N seconds divided by N (0 = 30 s) |
++| `ConfluxProbeMinBytes` | >= 0 bytes | Minimum delivered bytes in the window before a set's throughput estimate is used; below it the set counts as 0 B/s (0 = 32768) |
++| `ConfluxProbeWarmupInterval` | 0-3600 s | Refresh interval of the sliding window for `ConfluxSetSelection 4`, `5` and `6`: the last `ConfluxProbeInterval` seconds are split into buckets of this length and the window is recomputed as traffic arrives (0 = one bucket covering the whole window) |
+ | `ConfluxProbeLog` | 0-3 | Diagnostics for the measured-throughput selection (4, 5 and 6): 0 = off, 1 = log the mechanism (unchanged candidate tables are collapsed to one line), 2 = log only the mechanism (suppress tor's other log lines; errors kept), 3 = quiet: only a summary line per minute |
+ | `ConfluxDrainPct` | 0-255 | Leg drain percent before a leg switch is allowed; 100 lets a leg be swapped as soon as its in-flight data drains |
+ | `ConfluxLowExitThreshold` | 0-100 % | Exit-support ratio below which only one prebuilt set is built; 1 keeps the full ConfluxNumSets pool |
+diff --git a/doc/man/tor.1.txt b/doc/man/tor.1.txt
+index 2f0fb80..1a795ac 100644
+--- a/doc/man/tor.1.txt
++++ b/doc/man/tor.1.txt
+@@ -397,21 +397,20 @@ forward slash (/) in the configuration file and on the command line.
+     2 = set with fewest streams, 3 = set with lowest best-leg RTT,
+     4 = weighted by each set's measured real download throughput, 5 = the set
+     with the highest measured real download throughput only, 6 = hybrid: mode 4
+-    until every set has been measured once, then mode 5. Mode 4 spreads new
+-    streams in proportion to the delivered bytes/sec recently observed on each
+-    set, with a built-in 10% floor so no set is starved and every set keeps
+-    getting the real traffic needed to stay measurable. Mode 5 has no floor and
+-    no weighted spread: every new stream goes to the current fastest set, so
+-    that set keeps all the traffic. Mode 6 starts out exactly like mode 4 (and
+-    with ConfluxProbeWarmupInterval set it re-weights every warm-up interval from
+-    the cumulative data, so the connection is already fast during the warm-up),
+-    then switches to mode 5 once every candidate set has completed its first
+-    measurement window, which normally happens one ConfluxProbeInterval after
+-    the sets appear. Until any set has a measurement (all sets at 0 B/s, for
+-    example just after startup or after the whole pool went idle and decayed)
+-    modes 5 and 6 spread new streams uniformly at random so every set is sampled
+-    and a fastest one can be found. In all measured modes the measurement is
+-    re-taken every ConfluxProbeInterval seconds and ignores the
++    until every set's measurement window is full, then mode 5. Modes 4, 5 and 6
++    all measure each set the same way: the bytes the set delivered in the last
++    ConfluxProbeInterval seconds, refreshed every ConfluxProbeWarmupInterval
++    seconds (see those options). Mode 4 spreads new streams in proportion to that
++    measured throughput, with a built-in 10% floor so no set is starved and every
++    set keeps getting the real traffic needed to stay measurable. Mode 5 has no
++    floor and no weighted spread: every new stream goes to the current fastest
++    set, so that set keeps all the traffic. Mode 6 starts out exactly like mode 4
++    and switches to mode 5 once every candidate set has a full
++    ConfluxProbeInterval of history, which normally happens one
++    ConfluxProbeInterval after the sets appear. Until any set has a measurement
++    (all sets at 0 B/s, for example just after startup) modes 5 and 6 spread new
++    streams uniformly at random so every set is sampled and a fastest one can be
++    found. In all measured modes the measurement ignores the
+     ConfluxSetRttMax/ConfluxSetRttPct filters so all sets get sampled.
+     Valid range: 0-6. (Default: 1)
+ 
+@@ -428,32 +427,30 @@ forward slash (/) in the configuration file and on the command line.
+     Valid range: 0-100. (Default: 0)
+ 
+ [[ConfluxProbeInterval]] **ConfluxProbeInterval** __NUM__::
+-    DeltaTor extension: measurement window, in seconds, used by
+-    ConfluxSetSelection 4, 5 and 6. Every window each set's real delivered download
+-    throughput is re-estimated, so the fastest set is re-discovered and slow
+-    sets are given another chance. Because a window is only rolled when a new
+-    stream is placed, the throughput is measured over the part of the window in
+-    which the set actually delivered bytes, so idle time does not make an
+-    unused set look slow. 0 uses the internal default of 30. Valid range:
+-    0-3600. (Default: 0)
++    DeltaTor extension: length, in seconds, of the measurement window used by
++    ConfluxSetSelection 4, 5 and 6. Each set's throughput is the number of bytes
++    it delivered in the last this-many seconds divided by the window length, so
++    recent traffic dominates and a set that stops receiving traffic fades out of
++    the window instead of being remembered. The window slides: it is refreshed
++    every ConfluxProbeWarmupInterval seconds. 0 uses the internal default of 30.
++    Valid range: 0-3600. (Default: 0)
+ 
+ [[ConfluxProbeWarmupInterval]] **ConfluxProbeWarmupInterval** __NUM__::
+-    DeltaTor extension: early re-measurement interval, in seconds, for
+-    ConfluxSetSelection 4, 5 and 6. Until a set's first ConfluxProbeInterval has
+-    elapsed, its throughput estimate is refreshed at most this often instead of
+-    waiting for the full first window, so selection starts adapting sooner.
+-    Each early refresh uses the cumulative delivered bytes and active time since
+-    the window opened, not the short slice since the previous refresh, so a few
+-    seconds of data are never trusted on their own. Once the full
+-    ConfluxProbeInterval has elapsed the normal per-window measurement takes
+-    over. 0 disables the warm-up. It only has an effect when it is smaller than
+-    ConfluxProbeInterval. Valid range: 0-3600. (Default: 0)
++    DeltaTor extension: refresh interval, in seconds, of the sliding measurement
++    window used by ConfluxSetSelection 4, 5 and 6. The last
++    ConfluxProbeInterval seconds are divided into buckets of this length and the
++    window (the bytes in all of its buckets) is recomputed as traffic arrives, so
++    the weights and ranking are updated at this granularity. A smaller value
++    reacts faster but is noisier. 0 disables the split and uses a single bucket
++    covering the whole window, so nothing changes until the window turns over.
++    A value larger than ConfluxProbeInterval is treated as the whole window.
++    Valid range: 0-3600. (Default: 0)
+ 
+ [[ConfluxProbeMinBytes]] **ConfluxProbeMinBytes** __NUM__::
+     DeltaTor extension: minimum delivered bytes a conflux set must move inside
+-    one ConfluxProbeInterval window before its throughput estimate is trusted.
+-    Sets below it are sampled again and their estimate decays. 0 uses the
+-    internal default of 32768. Must be >= 0. (Default: 0)
++    the measurement window before its throughput estimate is used. A set below it
++    is treated as 0 B/s (in mode 4 its 10% floor still gets it sampled again).
++    0 uses the internal default of 32768. Must be >= 0. (Default: 0)
+ 
+ [[ConfluxProbeLog]] **ConfluxProbeLog** __NUM__::
+     DeltaTor extension: diagnostics for the measured-throughput set selection
+@@ -466,9 +463,10 @@ forward slash (/) in the configuration file and on the command line.
+     single summary line per minute (window and roll counters, the fastest
+     candidate, the floor, the total weight and the last set chosen).
+     In levels 2 and 3 the lines that tor buffers during startup are filtered
+-    too, so the log file starts directly with the mechanism output. Roll lines
+-    report both the full window (|elapsed|) and the part of it during which the
+-    set delivered bytes (|active|); only |active| is used for the estimate.
++    too, so the log file starts directly with the mechanism output. Window lines
++    report the bytes in the current sliding window, its length and the derived
++    bytes/sec, and mark the window as |full| once it covers a whole
++    ConfluxProbeInterval.
+     Candidate tables are printed only when they change: while the same sets
+     keep the same measured throughput, one "candidates unchanged" line per pick
+     replaces the per-set lines, which keeps a busy log readable. The mechanism
+diff --git a/src/app/config/config.c b/src/app/config/config.c
+index cb5ad30..a1d6dd1 100644
+--- a/src/app/config/config.c
++++ b/src/app/config/config.c
+@@ -3720,8 +3720,8 @@ options_validate_cb(const void *old_options_, void *options_, char **msg)
+ 
+   if (options->ConfluxProbeWarmupInterval < 0 ||
+       options->ConfluxProbeWarmupInterval > 3600) {
+-    REJECT("ConfluxProbeWarmupInterval must be between 0 (off) and 3600 "
+-           "seconds, and is only meaningful below ConfluxProbeInterval");
++    REJECT("ConfluxProbeWarmupInterval must be between 0 (single window "
++           "bucket) and 3600 seconds");
+   }
+ 
+   if (options->ConfluxProbeLog < 0 || options->ConfluxProbeLog > 3) {
+diff --git a/src/app/config/or_options_st.h b/src/app/config/or_options_st.h
+index 381412f..64a98e9 100644
+--- a/src/app/config/or_options_st.h
++++ b/src/app/config/or_options_st.h
+@@ -817,29 +817,28 @@ struct or_options_t {
+    * always keeps at least one candidate so streams can still attach. */
+   int ConfluxSetRttPct;
+ 
+-  /** DeltaTor extension: measurement window, in seconds, used by
+-   * ConfluxSetSelection 4. Each window every set's delivered download
+-   * throughput is re-estimated from its real traffic, so the fastest set is
+-   * re-discovered periodically. 0 (default) uses the internal default of 30. */
++  /** DeltaTor extension: length, in seconds, of the sliding measurement window
++   * used by ConfluxSetSelection 4, 5 and 6. A set's throughput is the bytes it
++   * delivered in the last this-many seconds divided by the window length, so
++   * recent traffic dominates and a set that stops receiving traffic fades out.
++   * 0 (default) uses the internal default of 30. */
+   int ConfluxProbeInterval;
+ 
+-  /** DeltaTor extension: minimum delivered bytes a set must move inside one
+-   * measurement window before its throughput estimate is trusted; below this
+-   * the estimate decays so the set is sampled again. 0 (default) uses the
+-   * internal default of 32768 bytes. */
++  /** DeltaTor extension: minimum delivered bytes a set must move inside the
++   * measurement window before its throughput estimate is used; below this the
++   * set counts as 0 B/s (mode 4 still gives it its floor share and samples it
++   * again). 0 (default) uses the internal default of 32768 bytes. */
+   int ConfluxProbeMinBytes;
+ 
+-  /** DeltaTor extension: early re-measurement interval, in seconds, for the
+-   * measured-throughput policies. While a set's first ConfluxProbeInterval has
+-   * not yet elapsed, its estimate is refreshed at most this often from the
+-   * cumulative bytes and active time since the window opened (not from the
+-   * short slice alone, which would be too noisy), so selection can start
+-   * adapting before the first full window. 0 (default) disables the warm-up and
+-   * waits for the full ConfluxProbeInterval, as before. */
++  /** DeltaTor extension: refresh interval, in seconds, of the sliding
++   * measurement window. The last ConfluxProbeInterval seconds are divided into
++   * buckets of this length and the window (the bytes in all of them) is
++   * recomputed as traffic arrives, so the weights and ranking update at this
++   * granularity. 0 (default) uses a single bucket covering the whole window. */
+   int ConfluxProbeWarmupInterval;
+ 
+   /** DeltaTor extension: verbosity of the measured-throughput set-selection
+-   * diagnostics (ConfluxSetSelection 4). 0 = off, 1 = log the mechanism
++   * diagnostics (ConfluxSetSelection 4, 5 and 6). 0 = off, 1 = log the mechanism
+    * alongside tor's own logs, 2 = log only the mechanism and suppress tor's
+    * other log lines (errors are still shown), 3 = quiet: only the window
+    * openings and one summary line per minute, with tor's other lines
+diff --git a/src/core/or/circuituse.c b/src/core/or/circuituse.c
+index 5d70e5c..a00bcf1 100644
+--- a/src/core/or/circuituse.c
++++ b/src/core/or/circuituse.c
+@@ -3475,11 +3475,5 @@ circuit_read_valid_data(origin_circuit_t *circ, uint16_t relay_body_len)
+   conflux_t *cfx = TO_CIRCUIT(circ)->conflux;
+   if (cfx) {
+     cfx->bytes_recv += relay_body_len;
+-    /* DeltaTor: tell the measured-throughput probe that this set is moving
+-     * bytes right now, so its estimate uses the time the set was really busy
+-     * rather than the whole lazily rolled wall-clock window. */
+-    if (relay_body_len > 0) {
+-      conflux_note_recv_activity(cfx);
+-    }
+   }
+ }
+diff --git a/src/core/or/conflux_params.c b/src/core/or/conflux_params.c
+index fa7b758..ff4efb6 100644
+--- a/src/core/or/conflux_params.c
++++ b/src/core/or/conflux_params.c
+@@ -290,10 +290,11 @@ conflux_params_get_probe_min_bytes(void)
+   return 32768;
+ }
+ 
+-/** DeltaTor extension: early re-measurement interval, in seconds, for the
+- * measured-throughput policies. While a set's first ConfluxProbeInterval has
+- * not elapsed, its estimate is refreshed at most this often from the cumulative
+- * data since the window opened. 0 (default) disables the warm-up. */
++/** DeltaTor extension: refresh interval, in seconds, of the sliding measurement
++ * window used by the measured-throughput policies. The last
++ * ConfluxProbeInterval seconds are divided into buckets of this length and the
++ * window is recomputed as traffic arrives. 0 (default) uses a single bucket
++ * covering the whole window. */
+ int
+ conflux_params_get_probe_warmup(void)
+ {
+diff --git a/src/core/or/conflux_params.h b/src/core/or/conflux_params.h
+index 905c0fa..2a97b10 100644
+--- a/src/core/or/conflux_params.h
++++ b/src/core/or/conflux_params.h
+@@ -25,14 +25,13 @@ typedef enum conflux_set_select_t {
+    * streams are spread uniformly at random so every set is sampled and a
+    * fastest one can be found. */
+   CONFLUX_SET_SELECT_MEASURED_FASTEST = 5,
+-  /** DeltaTor: hybrid. While any candidate set has not yet completed its first
+-   * measurement window, behave like CONFLUX_SET_SELECT_MEASURED (weighted spread
+-   * by measured throughput, refreshed every ConfluxProbeWarmupInterval from the
+-   * cumulative bytes since the window opened), so every set is measured and the
+-   * connection is still fast. Once every candidate has completed a window
+-   * (normally after ConfluxProbeInterval), switch to
+-   * CONFLUX_SET_SELECT_MEASURED_FASTEST and send every new stream only to the
+-   * fastest set. */
++  /** DeltaTor: hybrid. While any candidate set's sliding measurement window is
++   * not yet full, behave like CONFLUX_SET_SELECT_MEASURED (weighted spread by
++   * measured throughput, refreshed every ConfluxProbeWarmupInterval), so every
++   * set is measured and the connection is still fast. Once every candidate's
++   * window covers a full ConfluxProbeInterval (normally one ConfluxProbeInterval
++   * after the sets appear), switch to CONFLUX_SET_SELECT_MEASURED_FASTEST and
++   * send every new stream only to the fastest set. */
+   CONFLUX_SET_SELECT_HYBRID = 6,
+ } conflux_set_select_t;
+ 
+diff --git a/src/core/or/conflux_pool.c b/src/core/or/conflux_pool.c
+index 835e6b1..f64827a 100644
+--- a/src/core/or/conflux_pool.c
++++ b/src/core/or/conflux_pool.c
+@@ -201,6 +201,9 @@ conflux_free_(conflux_t *cfx)
+   conflux_clear_ooo_q(cfx);
+   smartlist_free(cfx->ooo_q);
+ 
++  /* DeltaTor: free the sliding-window throughput ring, if it was allocated. */
++  tor_free(cfx->mthr_buckets);
++
+   memwipe(cfx->nonce, 0, sizeof(cfx->nonce));
+   tor_free(cfx);
+ }
+@@ -1533,8 +1536,6 @@ conflux_conn_is_keepalive(const entry_connection_t *conn)
+ static struct {
+   uint64_t windows;
+   uint64_t rolls;
+-  uint64_t trusted;
+-  uint64_t decayed;
+   uint64_t picks;
+   time_t since;
+ } conflux_mthr_stats;
+@@ -1623,189 +1624,141 @@ conflux_mthr_log_candidates(const smartlist_t *cands, int n, bool weights,
+   conflux_mthr_table.repeats = 0;
+ }
+ 
+-/** DeltaTor extension: record that the given set delivered payload bytes right
+- * now. Called from the data path (once per delivered relay cell) so the
+- * measured-throughput probe can tell how long a set was really busy instead of
+- * assuming it was busy for the whole lazily rolled wall-clock window. */
+-void
+-conflux_note_recv_activity(conflux_t *cfx)
+-{
+-  uint64_t now_ms;
+-
+-  if (!cfx) {
+-    return;
+-  }
+-  now_ms = monotime_coarse_absolute_msec();
+-  if (cfx->mthr_first_active_ms == 0) {
+-    cfx->mthr_first_active_ms = now_ms;
+-  }
+-  cfx->mthr_last_active_ms = now_ms;
+-}
+-
+ /** DeltaTor extension: source of the "set#N" labels used by the ConfluxProbeLog
+  * lines. Process-local and diagnostics-only; assigned lazily when a set's
+- * measurement window is first opened. */
++ * measurement ring is first created. */
+ static uint64_t conflux_mthr_next_id = 1;
+ 
+-/** DeltaTor extension: length, in milliseconds, of the time the set actually
+- * delivered bytes during a window that has now lasted `elapsed_s` seconds,
+- * clamped to the wall clock so the two independent clocks cannot disagree.
+- * When no activity was recorded it returns the whole window, matching the old
+- * behaviour of dividing by the full elapsed time. */
+-static uint64_t
+-conflux_mthr_active_span_ms(const conflux_t *cfx, uint64_t elapsed_s)
+-{
+-  const bool had_activity = cfx->mthr_first_active_ms != 0 &&
+-    cfx->mthr_last_active_ms >= cfx->mthr_first_active_ms;
+-  uint64_t active_ms = had_activity ?
+-    cfx->mthr_last_active_ms - cfx->mthr_first_active_ms : 0;
+-  if (had_activity && active_ms == 0) {
+-    /* A single delivered cell: keep it as a real (tiny) measurement. */
+-    active_ms = 1;
+-  }
+-  if (active_ms > elapsed_s * 1000) {
+-    active_ms = elapsed_s * 1000;
+-  }
+-  return active_ms ? active_ms : elapsed_s * 1000;
+-}
+-
+-/** DeltaTor extension: fold a set's elapsed measurement window into its
+- * smoothed throughput estimate. Called lazily when a new stream is placed, so
+- * no timer or per-cell accounting is needed: it only reads the set's existing
+- * cumulative delivered-bytes counter. `now` is in seconds since epoch. */
++/** DeltaTor extension: upper bound on the number of buckets in the sliding
++ * window ring. A very small ConfluxProbeWarmupInterval combined with a very
++ * large ConfluxProbeInterval could otherwise allocate a lot of buckets; above
++ * this the buckets are simply widened, which barely changes the ordering. */
++#define CONFLUX_MTHR_MAX_BUCKETS 1024
++
++/** DeltaTor extension: fold the set's cumulative delivered-byte counter into its
++ * sliding-window throughput estimate. The window is the last
++ * ConfluxProbeInterval seconds, divided into ConfluxProbeWarmupInterval-second
++ * buckets (a single bucket covering the whole window when the warm-up interval
++ * is 0 or larger than the window). The estimate is the bytes delivered in the
++ * window divided by its length, so idle time counts against a set just like it
++ * would for any other measurement; there is no separate active-time correction
++ * and no smoothing across windows. Called lazily when a new stream is placed, so
++ * no timer or per-cell accounting is needed: it only reads the set's cumulative
++ * counter (bytes_recv). `now` is in seconds since epoch. */
+ static void
+-conflux_mthr_roll_window(conflux_t *cfx, time_t now)
++conflux_mthr_update_window(conflux_t *cfx, time_t now)
+ {
+   const uint64_t interval = (uint64_t) conflux_params_get_probe_interval();
+   const uint64_t warmup = (uint64_t) conflux_params_get_probe_warmup();
+   const uint64_t min_bytes = (uint64_t) conflux_params_get_probe_min_bytes();
+   const int probe_log = conflux_params_get_probe_log();
+ 
+-  if (cfx->mthr_win_start == 0) {
+-    /* First time this set is considered: open a fresh window and give it an id
+-     * for the diagnostic lines. */
+-    cfx->mthr_id = conflux_mthr_next_id++;
+-    cfx->mthr_win_start = (uint64_t) now;
++  /* Bucket length: the configured warm-up interval, or the whole window when
++   * there is no warm-up (or it is longer than the window). */
++  uint64_t tick = interval;
++  if (warmup > 0 && warmup <= interval) {
++    tick = warmup;
++  }
++  if (tick == 0) {
++    tick = 1;
++  }
++  uint64_t slots = (interval + tick - 1) / tick;
++  if (slots > CONFLUX_MTHR_MAX_BUCKETS) {
++    slots = CONFLUX_MTHR_MAX_BUCKETS;
++    tick = (interval + slots - 1) / slots;
++    if (tick == 0) {
++      tick = 1;
++    }
++  }
++  tor_assert(slots > 0);
++
++  /* If the parameters changed at runtime, drop the old ring and start over. */
++  if (cfx->mthr_buckets &&
++      (cfx->mthr_bucket_tick != tick || cfx->mthr_bucket_slots != slots)) {
++    tor_free(cfx->mthr_buckets);
++  }
++
++  if (!cfx->mthr_buckets) {
++    /* First time this set is measured: create the ring and give it an id for
++     * the diagnostic lines. The current bucket starts now, so the first window
++     * fills up over the next ConfluxProbeInterval seconds. */
++    cfx->mthr_buckets = tor_malloc_zero(slots * sizeof(uint64_t));
++    cfx->mthr_bucket_slots = slots;
++    cfx->mthr_bucket_tick = tick;
++    cfx->mthr_bucket_last = (uint64_t) now / tick;
+     cfx->mthr_prev_recv = cfx->bytes_recv;
+-    cfx->mthr_first_active_ms = 0;
+-    cfx->mthr_last_active_ms = 0;
+-    cfx->mthr_warmup_last = cfx->mthr_win_start;
+-    cfx->mthr_measured_once = false;
++    cfx->mthr_opened = (uint64_t) now;
++    cfx->mthr_window_full = false;
++    cfx->mthr_bps = 0;
++    cfx->mthr_id = conflux_mthr_next_id++;
+     conflux_mthr_stats.windows++;
+     if (probe_log) {
+       log_notice(LD_CONFLUXMTHR,
+                  "ConfluxProbe set#%"PRIu64" window opened: recv=%"PRIu64"B "
+-                 "interval=%"PRIu64"s warmup=%"PRIu64"s min_bytes=%"PRIu64"B",
+-                 cfx->mthr_id, cfx->bytes_recv, interval, warmup, min_bytes);
++                 "interval=%"PRIu64"s bucket=%"PRIu64"s slots=%"PRIu64" "
++                 "min_bytes=%"PRIu64"B",
++                 cfx->mthr_id, cfx->bytes_recv, interval, tick, slots,
++                 min_bytes);
+     }
+     return;
+   }
+ 
+-  /* Tolerate a clock going backwards by simply not rolling. */
+-  if (cfx->mthr_win_start > (uint64_t) now) {
++  const uint64_t now_tick = (uint64_t) now / tick;
++  if (now_tick < cfx->mthr_bucket_last) {
++    /* Wall clock went backwards; ignore this sample rather than corrupt the
++     * ring. The cumulative counter is re-baselined so the next sample is exact. */
++    cfx->mthr_prev_recv = cfx->bytes_recv;
+     return;
+   }
+-  const uint64_t elapsed = (uint64_t) now - cfx->mthr_win_start;
+-
+-  /* DeltaTor: warm-up. Until the first full ConfluxProbeInterval has elapsed,
+-   * re-derive the estimate every ConfluxProbeWarmupInterval seconds so selection
+-   * can start adapting early. A short slice would be too noisy to trust on its
+-   * own, so this uses the cumulative bytes and active time since the window
+-   * opened (the baseline and window start are deliberately not advanced) and
+-   * overwrites the estimate instead of smoothing it, because every value
+-   * already describes the whole interval since the window opened. It never
+-   * decays: a set that has not moved enough bytes yet keeps its previous
+-   * estimate until it has. */
+-  if (warmup > 0 && elapsed < interval) {
+-    if (cfx->mthr_warmup_last > (uint64_t) now ||
+-        (uint64_t) now - cfx->mthr_warmup_last < warmup) {
+-      return;
++
++  const uint64_t delta = (cfx->bytes_recv >= cfx->mthr_prev_recv) ?
++    cfx->bytes_recv - cfx->mthr_prev_recv : 0;
++  cfx->mthr_prev_recv = cfx->bytes_recv;
++
++  /* Advance the ring to the current bucket, zeroing every bucket that was
++   * skipped so bytes older than the window drop out. If more than a whole
++   * window passed, the loop below covers the entire ring exactly once. */
++  if (now_tick > cfx->mthr_bucket_last) {
++    uint64_t steps = now_tick - cfx->mthr_bucket_last;
++    if (steps > cfx->mthr_bucket_slots) {
++      steps = cfx->mthr_bucket_slots;
+     }
+-    cfx->mthr_warmup_last = (uint64_t) now;
+-
+-    const uint64_t c_delta = (cfx->bytes_recv >= cfx->mthr_prev_recv) ?
+-      cfx->bytes_recv - cfx->mthr_prev_recv : 0;
+-    const uint64_t c_span_ms = conflux_mthr_active_span_ms(cfx, elapsed);
+-    if (c_delta >= min_bytes && c_span_ms > 0) {
+-      const uint64_t bps = (c_delta * 1000) / c_span_ms;
+-      cfx->mthr_bps = bps;
+-      if (conflux_mthr_detailed_logs(probe_log)) {
+-        log_notice(LD_CONFLUXMTHR,
+-                   "ConfluxProbe set#%"PRIu64" warmup: elapsed=%"PRIu64"s "
+-                   "active=%"PRIu64".%03"PRIu64"s delta=%"PRIu64"B "
+-                   "bps=%"PRIu64"B/s (cumulative)",
+-                   cfx->mthr_id, elapsed, c_span_ms / 1000, c_span_ms % 1000,
+-                   c_delta, bps);
+-      }
+-    } else if (conflux_mthr_detailed_logs(probe_log)) {
+-      log_notice(LD_CONFLUXMTHR,
+-                 "ConfluxProbe set#%"PRIu64" warmup: elapsed=%"PRIu64"s "
+-                 "delta=%"PRIu64"B (low-traffic, not yet trusted)",
+-                 cfx->mthr_id, elapsed, c_delta);
++    for (uint64_t i = 1; i <= steps; i++) {
++      cfx->mthr_buckets[(cfx->mthr_bucket_last + i) %
++                        cfx->mthr_bucket_slots] = 0;
+     }
+-    return;
++    cfx->mthr_bucket_last = now_tick;
++    conflux_mthr_stats.rolls++;
+   }
+ 
+-  /* Wait until a full window has elapsed. */
+-  if (elapsed < interval) {
+-    return;
+-  }
++  cfx->mthr_buckets[cfx->mthr_bucket_last % cfx->mthr_bucket_slots] += delta;
+ 
+-  /* The set has now completed at least one full measurement window. The hybrid
+-   * policy uses this to leave the warm-up phase once every candidate has been
+-   * measured at least once. */
+-  cfx->mthr_measured_once = true;
++  uint64_t sum = 0;
++  for (uint64_t i = 0; i < cfx->mthr_bucket_slots; i++) {
++    sum += cfx->mthr_buckets[i];
++  }
+ 
+-  const uint64_t delta = (cfx->bytes_recv >= cfx->mthr_prev_recv) ?
+-    cfx->bytes_recv - cfx->mthr_prev_recv : 0;
++  /* The window is a little wider than ConfluxProbeInterval when it does not
++   * divide evenly by the bucket length; that only scales every set equally. */
++  const uint64_t window = cfx->mthr_bucket_slots * cfx->mthr_bucket_tick;
++  if (sum >= min_bytes) {
++    cfx->mthr_bps = sum / window;
++  } else {
++    /* Too little traffic in the window to trust: treat the set as 0 B/s. In
++     * the weighted policy the floor still gets it sampled again. */
++    cfx->mthr_bps = 0;
++  }
+ 
+-  /* DeltaTor: the window is only rolled when a new stream is placed, so
+-   * `elapsed` can include long stretches in which the set moved no bytes. Use
+-   * the monotonic time during which bytes actually arrived instead, so a set
+-   * that did all its work in a short burst is not reported as slow (and its
+-   * estimate is not decayed just because the client went quiet). The elapsed
+-   * wall clock stays the upper bound: the two clocks are independent. */
+-  const uint64_t span_ms = conflux_mthr_active_span_ms(cfx, elapsed);
++  if ((uint64_t) now >= cfx->mthr_opened + interval) {
++    cfx->mthr_window_full = true;
++  }
+ 
+-  cfx->mthr_prev_recv = cfx->bytes_recv;
+-  cfx->mthr_win_start = (uint64_t) now;
+-  cfx->mthr_warmup_last = cfx->mthr_win_start;
+-  cfx->mthr_first_active_ms = 0;
+-  cfx->mthr_last_active_ms = 0;
+-
+-  if (delta >= min_bytes && elapsed > 0 && span_ms > 0) {
+-    /* Bytes per second over the time the set was actually moving bytes. */
+-    const uint64_t bps = (delta * 1000) / span_ms;
+-    const uint64_t span_s = span_ms / 1000;
+-    const uint64_t span_frac = span_ms % 1000;
+-    /* Smooth across windows so a single bursty window does not dominate. */
+-    cfx->mthr_bps = (cfx->mthr_bps == 0) ? bps : (cfx->mthr_bps + bps) / 2;
+-    conflux_mthr_stats.rolls++;
+-    conflux_mthr_stats.trusted++;
+-    if (conflux_mthr_detailed_logs(probe_log)) {
+-      log_notice(LD_CONFLUXMTHR,
+-                 "ConfluxProbe set#%"PRIu64" roll: elapsed=%"PRIu64"s "
+-                 "active=%"PRIu64".%03"PRIu64"s delta=%"PRIu64"B "
+-                 "bps=%"PRIu64"B/s smoothed=%"PRIu64"B/s (trusted)",
+-                 cfx->mthr_id, elapsed, span_s, span_frac, delta, bps,
+-                 cfx->mthr_bps);
+-    }
+-  } else {
+-    /* Too little real traffic this window to trust: decay the estimate so the
+-     * set's floor share grows and it is probed again. */
+-    const uint64_t span_s = span_ms / 1000;
+-    const uint64_t span_frac = span_ms % 1000;
+-    cfx->mthr_bps /= 2;
+-    conflux_mthr_stats.rolls++;
+-    conflux_mthr_stats.decayed++;
+-    if (conflux_mthr_detailed_logs(probe_log)) {
+-      log_notice(LD_CONFLUXMTHR,
+-                 "ConfluxProbe set#%"PRIu64" roll: elapsed=%"PRIu64"s "
+-                 "active=%"PRIu64".%03"PRIu64"s delta=%"PRIu64"B "
+-                 "smoothed=%"PRIu64"B/s (low-traffic, decayed)",
+-                 cfx->mthr_id, elapsed, span_s, span_frac, delta,
+-                 cfx->mthr_bps);
+-    }
++  if (conflux_mthr_detailed_logs(probe_log)) {
++    log_notice(LD_CONFLUXMTHR,
++               "ConfluxProbe set#%"PRIu64" window: t=%"PRIu64"s "
++               "bytes=%"PRIu64"B window=%"PRIu64"s bps=%"PRIu64"B/s%s",
++               cfx->mthr_id, (uint64_t) now - cfx->mthr_opened, sum, window,
++               cfx->mthr_bps, cfx->mthr_window_full ? " (full)" : "");
+   }
+ }
+ 
+@@ -1846,24 +1799,21 @@ conflux_mthr_maybe_log_summary(const smartlist_t *cands, int n, bool weighted,
+   if (weighted) {
+     log_notice(LD_CONFLUXMTHR,
+                "ConfluxProbe summary: t=%"PRIu64"s windows=%"PRIu64" "
+-               "rolls=%"PRIu64" (trusted=%"PRIu64" decayed=%"PRIu64") "
+-               "picks=%"PRIu64" candidates=%d top=set#%"PRIu64" "
+-               "top_bps=%"PRIu64"B/s floor=%"PRIu64" total_weight=%"PRIu64" "
+-               "zero_sets=%d last=set#%"PRIu64,
++               "rolls=%"PRIu64" picks=%"PRIu64" candidates=%d "
++               "top=set#%"PRIu64" top_bps=%"PRIu64"B/s floor=%"PRIu64" "
++               "total_weight=%"PRIu64" zero_sets=%d last=set#%"PRIu64,
+                (uint64_t)(now - conflux_mthr_stats.since),
+                conflux_mthr_stats.windows, conflux_mthr_stats.rolls,
+-               conflux_mthr_stats.trusted, conflux_mthr_stats.decayed,
+                conflux_mthr_stats.picks, n, top_id, top_bps, floor, total, zero,
+                chosen_id);
+   } else {
+     log_notice(LD_CONFLUXMTHR,
+                "ConfluxProbe summary: t=%"PRIu64"s windows=%"PRIu64" "
+-               "rolls=%"PRIu64" (trusted=%"PRIu64" decayed=%"PRIu64") "
+-               "picks=%"PRIu64" candidates=%d top=set#%"PRIu64" "
+-               "top_bps=%"PRIu64"B/s (exploit) zero_sets=%d last=set#%"PRIu64,
++               "rolls=%"PRIu64" picks=%"PRIu64" candidates=%d "
++               "top=set#%"PRIu64" top_bps=%"PRIu64"B/s (exploit) "
++               "zero_sets=%d last=set#%"PRIu64,
+                (uint64_t)(now - conflux_mthr_stats.since),
+                conflux_mthr_stats.windows, conflux_mthr_stats.rolls,
+-               conflux_mthr_stats.trusted, conflux_mthr_stats.decayed,
+                conflux_mthr_stats.picks, n, top_id, top_bps, zero,
+                chosen_id);
+   }
+@@ -1872,25 +1822,27 @@ conflux_mthr_maybe_log_summary(const smartlist_t *cands, int n, bool weighted,
+   conflux_mthr_stats.since = now;
+ }
+ 
+-/** DeltaTor extension: roll every candidate's measurement window. Shared by the
+- * measured-throughput selection policies (4, 5 and 6) before they pick. */
++/** DeltaTor extension: advance every candidate's sliding measurement window.
++ * Shared by the measured-throughput selection policies (4, 5 and 6) before they
++ * pick. */
+ static void
+ conflux_mthr_roll_all(smartlist_t *cands, time_t now)
+ {
+   SMARTLIST_FOREACH_BEGIN(cands, conflux_set_candidate_t *, c) {
+-    conflux_mthr_roll_window(c->cfx, now);
++    conflux_mthr_update_window(c->cfx, now);
+   } SMARTLIST_FOREACH_END(c);
+ }
+ 
+-/** DeltaTor extension: true if some candidate set has not yet completed its
+- * first measurement window. The hybrid policy (ConfluxSetSelection 6) stays in
+- * the weighted warm-up phase while this is true and switches to pure exploit
+- * once every candidate has been measured at least once. */
++/** DeltaTor extension: true if some candidate set's sliding window is not full
++ * yet. The hybrid policy (ConfluxSetSelection 6) stays in the weighted warm-up
++ * phase while this is true and switches to pure exploit once every candidate's
++ * window covers a full ConfluxProbeInterval. A rebuilt set starts a fresh ring,
++ * so it re-warms the pool until it has a full window of its own. */
+ static bool
+-conflux_mthr_any_unmeasured(const smartlist_t *cands)
++conflux_mthr_any_not_full(const smartlist_t *cands)
+ {
+   SMARTLIST_FOREACH_BEGIN(cands, conflux_set_candidate_t *, c) {
+-    if (!c->cfx->mthr_measured_once) {
++    if (!c->cfx->mthr_window_full) {
+       return true;
+     }
+   } SMARTLIST_FOREACH_END(c);
+@@ -2089,17 +2041,16 @@ conflux_pick_set_from_candidates(smartlist_t *cands, bool keepalive_balance,
+         /* 5: pure exploit, always. */
+         exploit = true;
+       } else if (policy == CONFLUX_SET_SELECT_HYBRID) {
+-        /* 6: weighted spread like mode 4 until every candidate has completed
+-         * its first measurement window, then pure exploit like mode 5. */
+-        const bool warmup = conflux_mthr_any_unmeasured(cands);
++        /* 6: weighted spread like mode 4 until every candidate's sliding window
++         * covers a full ConfluxProbeInterval, then pure exploit like mode 5. */
++        const bool warmup = conflux_mthr_any_not_full(cands);
+         /* Log every phase change, including the very first phase (-1 = not
+          * logged yet), so the active phase is always visible in the log. */
+         static int mthr_hybrid_logged_phase = -1;
+         if (probe_log && (int)warmup != mthr_hybrid_logged_phase) {
+           mthr_hybrid_logged_phase = (int)warmup;
+           log_notice(LD_CONFLUXMTHR,
+-                     "ConfluxProbe hybrid: phase=%s (all candidates "
+-                     "measured=%s)",
++                     "ConfluxProbe hybrid: phase=%s (all windows full=%s)",
+                      warmup ? "warmup (weighted)" : "exploit (fastest only)",
+                      warmup ? "no" : "yes");
+         }
+diff --git a/src/core/or/conflux_pool.h b/src/core/or/conflux_pool.h
+index 74a375b..7ce32ac 100644
+--- a/src/core/or/conflux_pool.h
++++ b/src/core/or/conflux_pool.h
+@@ -43,12 +43,6 @@ void conflux_process_linked_ack(circuit_t *circ);
+ typedef struct conflux_t conflux_t;
+ void conflux_log_set(int loglevel, const conflux_t *cfx, bool is_client);
+ 
+-/** DeltaTor extension: note that a conflux set just delivered payload bytes, so
+- * the measured-throughput probe can measure the time the set was actually busy
+- * instead of the whole lazily rolled wall-clock window. Called from the data
+- * path, once per delivered relay cell. */
+-void conflux_note_recv_activity(conflux_t *cfx);
+-
+ #ifdef TOR_UNIT_TESTS
+ bool launch_new_set(int num_legs);
+ void conflux_clear_shutdown(void);
+diff --git a/src/core/or/conflux_st.h b/src/core/or/conflux_st.h
+index 54758fa..c527c82 100644
+--- a/src/core/or/conflux_st.h
++++ b/src/core/or/conflux_st.h
+@@ -147,40 +147,31 @@ struct conflux_t {
+   uint64_t bytes_sent;
+   uint64_t bytes_recv;
+ 
+-  /** DeltaTor: measured-throughput selection (ConfluxSetSelection 4, 5 and 6)
+-   * state. Wall-clock start (seconds since epoch; 0 = window not opened yet) of
+-   * the current measurement window, the set's cumulative delivered-bytes
+-   * snapshot at that point, and the smoothed delivered bytes/sec over recent
+-   * windows. */
+-  uint64_t mthr_win_start;
++  /** DeltaTor: sliding-window throughput measurement (ConfluxSetSelection 4,
++   * 5 and 6). The window is the last ConfluxProbeInterval seconds, divided into
++   * ConfluxProbeWarmupInterval-second buckets; mthr_buckets is that ring,
++   * mthr_bucket_slots its length, mthr_bucket_tick the bucket length in
++   * seconds, mthr_bucket_last the absolute bucket index (now / tick) of the
++   * newest bucket touched, and mthr_prev_recv the cumulative delivered-bytes
++   * snapshot taken at the previous update. mthr_bps is derived from the ring:
++   * the bytes delivered in the window divided by its length. */
++  uint64_t *mthr_buckets;
++  uint64_t mthr_bucket_slots;
++  uint64_t mthr_bucket_tick;
++  uint64_t mthr_bucket_last;
+   uint64_t mthr_prev_recv;
+   uint64_t mthr_bps;
+ 
+-  /** DeltaTor: monotonic-millisecond timestamps of the first and last payload
+-   * byte counted in the current measurement window (0 = no byte seen yet).
+-   * A window is only rolled when a new stream is placed, so the wall-clock
+-   * window length includes idle time; these two let the estimate use the time
+-   * during which the set was actually moving bytes. */
+-  uint64_t mthr_first_active_ms;
+-  uint64_t mthr_last_active_ms;
+-
+-  /** DeltaTor: wall-clock (seconds since epoch) of the last warm-up
+-   * re-evaluation of this window. While the first full ConfluxProbeInterval has
+-   * not elapsed, the estimate is refreshed at most every
+-   * ConfluxProbeWarmupInterval seconds. Initialised to the window start so the
+-   * first refresh happens one warm-up interval after the window opened. */
+-  uint64_t mthr_warmup_last;
+-
+-  /** DeltaTor: true once this set has completed at least one full measurement
+-   * window (the first normal roll). The hybrid selection policy uses it to tell
+-   * the warm-up phase (some candidate has not been measured yet) from the
+-   * exploit phase (every candidate has been measured). A freshly built set gets
+-   * a new conflux_t, so it starts false and re-warms the pool until measured. */
+-  bool mthr_measured_once;
++  /** DeltaTor: wall-clock second at which the ring was created, and whether it
++   * has since covered a full ConfluxProbeInterval. The hybrid policy stays in
++   * the weighted warm-up phase until the window is full. A freshly built set
++   * gets a new conflux_t, so it starts false and re-warms the pool. */
++  uint64_t mthr_opened;
++  bool mthr_window_full;
+ 
+   /** DeltaTor: process-local, monotonically increasing id used only to label
+    * the ConfluxProbeLog diagnostic lines ("set#N"). Assigned lazily the first
+-   * time the set's measurement window is opened. */
++   * time the set's measurement ring is created. */
+   uint64_t mthr_id;
+ 
+   /**
+-- 
+2.56.0.windows.2
+
