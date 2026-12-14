@@ -19,7 +19,7 @@ jobs:
 
       - uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
             git autoconf automake libtool m4 make patch zip
@@ -56,11 +56,11 @@ jobs:
           autoreconf -fi
           mkdir -p ../build
           cd ../build
-          ZSTD_CFLAGS='-L/mingw64/include' ZSTD_LIBS='-L/mingw64/lib -lzstd' \
+          ZSTD_CFLAGS='-I/ucrt64/include' ZSTD_LIBS='-L/ucrt64/lib -lzstd' \
             ../tor-src/configure \
               --build=x86_64-w64-mingw32 \
               --host=x86_64-w64-mingw32 \
-              --with-openssl-dir=/mingw64 \
+              --with-openssl-dir=/ucrt64 \
               --with-malloc=jemalloc \
               --disable-asciidoc \
               --disable-unittests \
@@ -74,7 +74,7 @@ jobs:
           mkdir -p dist/data
           cp build/src/app/tor.exe dist/
           cp torrc-windows dist/torrc
-          ldd build/src/app/tor.exe | awk '/mingw64/ {print $3}' | sort -u | while read -r dll; do
+          ldd build/src/app/tor.exe | awk '/ucrt64/ {print $3}' | sort -u | while read -r dll; do
             [ -f "$dll" ] && cp "$dll" dist/
           done
           cp tor-src/src/config/geoip dist/data/geoip
