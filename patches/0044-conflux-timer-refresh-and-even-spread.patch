@@ -1,0 +1,352 @@
+From f85788ae229189777a7901518a7bf1d65dc1e766 Mon Sep 17 00:00:00 2001
+From: AhmadGolbooee <AhmadGolbooee.Main@gmail.com>
+Date: Mon, 14 Dec 2026 23:16:22 +0330
+Subject: [PATCH] conflux: refresh the sliding window on a timer and spread
+ bytes over buckets
+
+Two fixes to the sliding-window measurement used by ConfluxSetSelection 4, 5
+and 6.
+
+The window used to be refreshed only when a new stream was placed, so an idle
+client never turned its buckets over and the ranking could stay stale for as
+long as the client stayed quiet. Every set's window is now also advanced by a
+timer that fires once per ConfluxProbeWarmupInterval-second bucket (once per
+ConfluxProbeInterval when there is no warm-up), iterating every client set --
+linked or still waiting to be linked -- so the weights, the fastest set and the
+hybrid phase change at exactly the configured granularity even with no traffic
+at all. The timer is created the first time a set is measured and stopped from
+conflux_notify_shutdown() and conflux_pool_free_all(), so a client that does not
+use the measured-throughput policies never gets one.
+
+The bucket length and slot count moved into conflux_mthr_window_geometry() so
+the ring and the timer cannot disagree about when a bucket turns over.
+
+Second, new bytes were all credited to the newest bucket. The counter only says
+how many bytes arrived since the previous update, so with a gap longer than one
+bucket -- a long idle stretch, or a refresh that woke up late -- the whole gap's
+traffic landed in a single bucket and that set looked far faster than it was.
+The bytes are now spread evenly over the buckets the gap covers, and only the
+part still inside the window is kept, so a gap longer than ConfluxProbeInterval
+costs the set the bytes that have already faded out instead of crediting them.
+
+The ConfluxProbeInterval and ConfluxProbeWarmupInterval documentation now
+describes the timer refresh and the even spread.
+---
+ doc/DELTATOR-CHANGES.md    |   2 +-
+ doc/man/tor.1.txt          |  16 +--
+ src/core/or/conflux_pool.c | 196 ++++++++++++++++++++++++++++++++-----
+ 3 files changed, 185 insertions(+), 29 deletions(-)
+
+diff --git a/doc/DELTATOR-CHANGES.md b/doc/DELTATOR-CHANGES.md
+index e4ac946..268be19 100644
+--- a/doc/DELTATOR-CHANGES.md
++++ b/doc/DELTATOR-CHANGES.md
+@@ -19,7 +19,7 @@ All options are validated in `src/app/config/config.c` and documented in
+ | `ConfluxSetRttPct` | 0-100 % | Restrict new streams to the best N% of sets by RTT (keeps at least one set) |
+ | `ConfluxProbeInterval` | 0-3600 s | Length of the sliding measurement window for `ConfluxSetSelection 4`, `5` and `6`: a set's throughput is the bytes it delivered in the last N seconds divided by N (0 = 30 s) |
+ | `ConfluxProbeMinBytes` | >= 0 bytes | Minimum delivered bytes in the window before a set's throughput estimate is used; below it the set counts as 0 B/s (0 = 32768) |
+-| `ConfluxProbeWarmupInterval` | 0-3600 s | Refresh interval of the sliding window for `ConfluxSetSelection 4`, `5` and `6`: the last `ConfluxProbeInterval` seconds are split into buckets of this length and the window is recomputed as traffic arrives (0 = one bucket covering the whole window) |
++| `ConfluxProbeWarmupInterval` | 0-3600 s | Refresh interval of the sliding window for `ConfluxSetSelection 4`, `5` and `6`: the last `ConfluxProbeInterval` seconds are split into buckets of this length and the window is recomputed once per bucket on a timer, so ranking changes even while idle (0 = one bucket covering the whole window) |
+ | `ConfluxProbeLog` | 0-3 | Diagnostics for the measured-throughput selection (4, 5 and 6): 0 = off, 1 = log the mechanism (unchanged candidate tables are collapsed to one line), 2 = log only the mechanism (suppress tor's other log lines; errors kept), 3 = quiet: only a summary line per minute |
+ | `ConfluxDrainPct` | 0-255 | Leg drain percent before a leg switch is allowed; 100 lets a leg be swapped as soon as its in-flight data drains |
+ | `ConfluxLowExitThreshold` | 0-100 % | Exit-support ratio below which only one prebuilt set is built; 1 keeps the full ConfluxNumSets pool |
+diff --git a/doc/man/tor.1.txt b/doc/man/tor.1.txt
+index 9d9e0f6..039782c 100644
+--- a/doc/man/tor.1.txt
++++ b/doc/man/tor.1.txt
+@@ -432,18 +432,22 @@ forward slash (/) in the configuration file and on the command line.
+     it delivered in the last this-many seconds divided by the window length, so
+     recent traffic dominates and a set that stops receiving traffic fades out of
+     the window instead of being remembered. The window slides: it is refreshed
+-    every ConfluxProbeWarmupInterval seconds. 0 uses the internal default of 30.
++    every ConfluxProbeWarmupInterval seconds on a timer, so it keeps turning over
++    even while no new stream is placed. 0 uses the internal default of 30.
+     Valid range: 0-3600. (Default: 0)
+ 
+ [[ConfluxProbeWarmupInterval]] **ConfluxProbeWarmupInterval** __NUM__::
+     DeltaTor extension: refresh interval, in seconds, of the sliding measurement
+     window used by ConfluxSetSelection 4, 5 and 6. The last
+     ConfluxProbeInterval seconds are divided into buckets of this length and the
+-    window (the bytes in all of its buckets) is recomputed as traffic arrives, so
+-    the weights and ranking are updated at this granularity. A smaller value
+-    reacts faster but is noisier. 0 disables the split and uses a single bucket
+-    covering the whole window, so nothing changes until the window turns over.
+-    A value larger than ConfluxProbeInterval is treated as the whole window.
++    window (the bytes in all of its buckets) is recomputed once per bucket on a
++    timer, so the weights and ranking are updated at this granularity even while
++    the client is idle. Bytes counted between two refreshes are spread evenly
++    over the buckets they belong to, so a long gap does not get credited to a
++    single bucket. A smaller value reacts faster but is noisier. 0 disables the
++    split and uses a single bucket covering the whole window, so nothing changes
++    until the window turns over. A value larger than ConfluxProbeInterval is
++    treated as the whole window.
+     Valid range: 0-3600. (Default: 0)
+ 
+ [[ConfluxProbeMinBytes]] **ConfluxProbeMinBytes** __NUM__::
+diff --git a/src/core/or/conflux_pool.c b/src/core/or/conflux_pool.c
+index 03d337b..300eba7 100644
+--- a/src/core/or/conflux_pool.c
++++ b/src/core/or/conflux_pool.c
+@@ -42,6 +42,7 @@
+ 
+ #include "lib/crypt_ops/crypto_rand.h"
+ #include "lib/crypt_ops/crypto_util.h"
++#include "lib/evloop/timers.h"
+ 
+ /* Indicate if we are shutting down. This is used so we avoid recovering a
+  * conflux set on total shutdown. */
+@@ -1635,26 +1636,21 @@ static uint64_t conflux_mthr_next_id = 1;
+  * this the buckets are simply widened, which barely changes the ordering. */
+ #define CONFLUX_MTHR_MAX_BUCKETS 1024
+ 
+-/** DeltaTor extension: fold the set's cumulative delivered-byte counter into its
+- * sliding-window throughput estimate. The window is the last
+- * ConfluxProbeInterval seconds, divided into ConfluxProbeWarmupInterval-second
+- * buckets (a single bucket covering the whole window when the warm-up interval
+- * is 0 or larger than the window). The estimate is the bytes delivered in the
+- * window divided by its length, so idle time counts against a set just like it
+- * would for any other measurement; there is no separate active-time correction
+- * and no smoothing across windows. Called lazily when a new stream is placed, so
+- * no timer or per-cell accounting is needed: it only reads the set's cumulative
+- * counter (bytes_recv). `now` is in seconds since epoch. */
++/** DeltaTor extension: work out the geometry of the sliding measurement
++ * window: the bucket length (the configured ConfluxProbeWarmupInterval when it
++ * is a positive value no longer than the window, otherwise the whole
++ * ConfluxProbeInterval, so 0 means a single bucket covering the window) and the
++ * number of buckets in the ring, capped at CONFLUX_MTHR_MAX_BUCKETS so a tiny
++ * warm-up interval combined with a huge window cannot allocate unbounded
++ * memory (the buckets are widened instead). The periodic refresh timer and the
++ * ring both use this, so a bucket turns over exactly when the timer fires.
++ * Either output pointer may be NULL. */
+ static void
+-conflux_mthr_update_window(conflux_t *cfx, time_t now)
++conflux_mthr_window_geometry(uint64_t *tick_out, uint64_t *slots_out)
+ {
+   const uint64_t interval = (uint64_t) conflux_params_get_probe_interval();
+   const uint64_t warmup = (uint64_t) conflux_params_get_probe_warmup();
+-  const uint64_t min_bytes = (uint64_t) conflux_params_get_probe_min_bytes();
+-  const int probe_log = conflux_params_get_probe_log();
+ 
+-  /* Bucket length: the configured warm-up interval, or the whole window when
+-   * there is no warm-up (or it is longer than the window). */
+   uint64_t tick = interval;
+   if (warmup > 0 && warmup <= interval) {
+     tick = warmup;
+@@ -1672,6 +1668,129 @@ conflux_mthr_update_window(conflux_t *cfx, time_t now)
+   }
+   tor_assert(slots > 0);
+ 
++  if (tick_out) {
++    *tick_out = tick;
++  }
++  if (slots_out) {
++    *slots_out = slots;
++  }
++}
++
++/** DeltaTor extension: forward declaration, so the periodic refresh can be
++ * wired up before the window update itself is defined. */
++static void conflux_mthr_update_window(conflux_t *cfx, time_t now);
++
++/** DeltaTor extension: the timer that keeps every measured set's window moving
++ * on its own, so the ring turns over and the ranking is refreshed at
++ * ConfluxProbeWarmupInterval granularity instead of only at the next pick.
++ * Created the first time a set is measured and freed with the pool. */
++static tor_timer_t *conflux_mthr_timer = NULL;
++
++/** DeltaTor extension: arm the refresh timer for the next bucket. Using the
++ * bucket length as the period means a bucket turns over exactly when the timer
++ * fires, so no bucket is ever skipped. */
++static void
++conflux_mthr_timer_schedule(void)
++{
++  uint64_t tick = 0;
++  conflux_mthr_window_geometry(&tick, NULL);
++
++  struct timeval tv;
++  tv.tv_sec = (long)tick;
++  tv.tv_usec = 0;
++  timer_schedule(conflux_mthr_timer, &tv);
++}
++
++/** DeltaTor extension: periodic window refresh. Advances every client set's
++ * sliding window -- including sets still waiting to be linked, so they are
++ * measured by the time they become candidates -- and re-arms itself for the
++ * next bucket. Only the client pools matter: set selection for new streams is a
++ * client-side decision. */
++static void
++conflux_mthr_timer_cb(tor_timer_t *timer, void *arg,
++                      const struct monotime_t *now_mono)
++{
++  (void)timer;
++  (void)arg;
++  (void)now_mono;
++
++  if (shutting_down) {
++    /* Do not re-arm: the pools are about to go away. */
++    if (conflux_mthr_timer) {
++      timer_disable(conflux_mthr_timer);
++    }
++    return;
++  }
++
++  const time_t now = time(NULL);
++
++  if (client_linked_pool) {
++    DIGEST256MAP_FOREACH(client_linked_pool, key, conflux_t *, cfx) {
++      conflux_mthr_update_window(cfx, now);
++    } DIGEST256MAP_FOREACH_END;
++  }
++
++  if (client_unlinked_pool) {
++    DIGEST256MAP_FOREACH(client_unlinked_pool, key, unlinked_circuits_t *,
++                         unlinked) {
++      if (unlinked->cfx) {
++        conflux_mthr_update_window(unlinked->cfx, now);
++      }
++    } DIGEST256MAP_FOREACH_END;
++  }
++
++  conflux_mthr_timer_schedule();
++}
++
++/** DeltaTor extension: start the periodic refresh if it is not running yet.
++ * Called the first time a set opens a measurement window, so an idle client or
++ * one that does not use ConfluxSetSelection 4/5/6 never gets a timer. */
++static void
++conflux_mthr_timer_start(void)
++{
++  if (conflux_mthr_timer) {
++    return;
++  }
++  conflux_mthr_timer = timer_new(conflux_mthr_timer_cb, NULL);
++  if (!conflux_mthr_timer) {
++    return;
++  }
++  conflux_mthr_timer_schedule();
++}
++
++/** DeltaTor extension: stop and free the periodic refresh. Safe to call more
++ * than once, and safe when the timer was never created. */
++static void
++conflux_mthr_timer_stop(void)
++{
++  if (conflux_mthr_timer) {
++    timer_disable(conflux_mthr_timer);
++    timer_free(conflux_mthr_timer); /* sets conflux_mthr_timer to NULL */
++  }
++}
++
++/** DeltaTor extension: fold the set's cumulative delivered-byte counter into its
++ * sliding-window throughput estimate. The window is the last
++ * ConfluxProbeInterval seconds, divided into ConfluxProbeWarmupInterval-second
++ * buckets (a single bucket covering the whole window when the warm-up interval
++ * is 0 or larger than the window). The estimate is the bytes delivered in the
++ * window divided by its length, so idle time counts against a set just like it
++ * would for any other measurement; there is no separate active-time correction
++ * and no smoothing across windows. It only reads the set's cumulative counter
++ * (bytes_recv), so no per-cell accounting is needed. It runs on a timer at the
++ * bucket granularity (see conflux_mthr_timer_cb) and also at pick time, which
++ * keeps the value exact right when a stream is placed. `now` is in seconds
++ * since epoch. */
++static void
++conflux_mthr_update_window(conflux_t *cfx, time_t now)
++{
++  const uint64_t interval = (uint64_t) conflux_params_get_probe_interval();
++  const uint64_t min_bytes = (uint64_t) conflux_params_get_probe_min_bytes();
++  const int probe_log = conflux_params_get_probe_log();
++
++  uint64_t tick = 0, slots = 0;
++  conflux_mthr_window_geometry(&tick, &slots);
++
+   /* If the parameters changed at runtime, drop the old ring and start over. */
+   if (cfx->mthr_buckets &&
+       (cfx->mthr_bucket_tick != tick || cfx->mthr_bucket_slots != slots)) {
+@@ -1692,6 +1811,8 @@ conflux_mthr_update_window(conflux_t *cfx, time_t now)
+     cfx->mthr_bps = 0;
+     cfx->mthr_id = conflux_mthr_next_id++;
+     conflux_mthr_stats.windows++;
++    /* Make sure the window keeps moving on its own from now on. */
++    conflux_mthr_timer_start();
+     if (probe_log) {
+       log_notice(LD_CONFLUXMTHR,
+                  "ConfluxProbe set#%"PRIu64" window opened: recv=%"PRIu64"B "
+@@ -1715,23 +1836,46 @@ conflux_mthr_update_window(conflux_t *cfx, time_t now)
+     cfx->bytes_recv - cfx->mthr_prev_recv : 0;
+   cfx->mthr_prev_recv = cfx->bytes_recv;
+ 
++  const uint64_t old_last = cfx->mthr_bucket_last;
++  /* The ring was (re)built from the geometry computed at the top of this
++   * function, so its slot count already matches `slots`. */
++
+   /* Advance the ring to the current bucket, zeroing every bucket that was
+    * skipped so bytes older than the window drop out. If more than a whole
+    * window passed, the loop below covers the entire ring exactly once. */
+-  if (now_tick > cfx->mthr_bucket_last) {
+-    uint64_t steps = now_tick - cfx->mthr_bucket_last;
+-    if (steps > cfx->mthr_bucket_slots) {
+-      steps = cfx->mthr_bucket_slots;
++  if (now_tick > old_last) {
++    uint64_t steps = now_tick - old_last;
++    if (steps > slots) {
++      steps = slots;
+     }
+     for (uint64_t i = 1; i <= steps; i++) {
+-      cfx->mthr_buckets[(cfx->mthr_bucket_last + i) %
+-                        cfx->mthr_bucket_slots] = 0;
++      cfx->mthr_buckets[(old_last + i) % slots] = 0;
+     }
+     cfx->mthr_bucket_last = now_tick;
+     conflux_mthr_stats.rolls++;
+   }
+ 
+-  cfx->mthr_buckets[cfx->mthr_bucket_last % cfx->mthr_bucket_slots] += delta;
++  /* Spread the new bytes over the buckets they belong to instead of dropping
++   * them all in the newest one. The counter only says how many bytes arrived
++   * since the previous update, so they are assumed to be spread evenly over the
++   * gap old_last..now_tick. Only the part of that gap still inside the window
++   * is kept: the rest has already dropped out of the ring, which is what makes
++   * a long idle gap cost the set those bytes instead of crediting them all to
++   * one bucket. */
++  const uint64_t span = now_tick - old_last + 1;   /* >= 1 */
++  const uint64_t kept = (span < slots) ? span : slots;
++  const uint64_t first_abs = now_tick - kept + 1;  /* oldest in-window bucket */
++  const uint64_t base = delta / span;
++  const uint64_t rem = delta % span;
++  for (uint64_t abs_b = first_abs; abs_b <= now_tick; abs_b++) {
++    uint64_t add = base;
++    /* Hand the leftover bytes to the newest buckets of the gap, which are the
++     * ones certainly still inside the window. */
++    if (abs_b + rem > now_tick) {
++      add++;
++    }
++    cfx->mthr_buckets[abs_b % slots] += add;
++  }
+ 
+   uint64_t sum = 0;
+   for (uint64_t i = 0; i < cfx->mthr_bucket_slots; i++) {
+@@ -3026,6 +3170,9 @@ void
+ conflux_notify_shutdown(void)
+ {
+   shutting_down = true;
++  /* DeltaTor: stop the periodic window refresh before anything it touches can
++   * go away. */
++  conflux_mthr_timer_stop();
+ }
+ 
+ #ifdef TOR_UNIT_TESTS
+@@ -3045,6 +3192,11 @@ conflux_clear_shutdown(void)
+ void
+ conflux_pool_free_all(void)
+ {
++  /* DeltaTor: the refresh timer iterates these pools, so it must be gone
++   * first. (It is already stopped by conflux_notify_shutdown(); this is the
++   * belt-and-braces path for callers that skip that step, e.g. unit tests.) */
++  conflux_mthr_timer_stop();
++
+   digest256map_free(client_linked_pool, free_conflux_void_);
+   digest256map_free(server_linked_pool, free_conflux_void_);
+   digest256map_free(client_unlinked_pool, free_unlinked_void_);
+-- 
+2.56.0.windows.2
+
