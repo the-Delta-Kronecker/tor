@@ -1,7 +1,6 @@
 name: Android build
 
 on:
-  push:
   workflow_dispatch:
 
 permissions:
