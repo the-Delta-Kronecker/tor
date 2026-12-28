@@ -1,0 +1,744 @@
+diff --git a/src/lib/tls/tortls_internal.h b/src/lib/tls/tortls_internal.h
+index 7718c42..8849d3e 100644
+--- a/src/lib/tls/tortls_internal.h
++++ b/src/lib/tls/tortls_internal.h
+@@ -17,6 +17,10 @@ int tor_errno_to_tls_error(int e);
+ #ifdef ENABLE_OPENSSL
+ int tor_tls_get_error(tor_tls_t *tls, int r, int extra,
+                   const char *doing, int severity, int domain);
++#ifdef TOR_UNIT_TESTS
++int tor_tls_fragment_client_hello(const uint8_t *in, size_t len,
++                                  uint8_t **out, size_t *out_len);
++#endif
+ #endif
+ 
+ tor_tls_context_t *tor_tls_context_new(crypto_pk_t *identity,
+diff --git a/src/lib/tls/tortls_openssl.c b/src/lib/tls/tortls_openssl.c
+index 3023d8e..463341a 100644
+--- a/src/lib/tls/tortls_openssl.c
++++ b/src/lib/tls/tortls_openssl.c
+@@ -25,6 +25,8 @@
+    * <winsock.h> and mess things up, in at least some openssl versions. */
+   #include <winsock2.h>
+   #include <ws2tcpip.h>
++#else
++  #include <netinet/tcp.h>
+ #endif /* defined(_WIN32) */
+ 
+ #include "lib/crypt_ops/crypto_cipher.h"
+@@ -630,6 +632,464 @@ tor_tls_context_new(crypto_pk_t *identity, unsigned int key_lifetime,
+   return NULL;
+ }
+ 
++/* DeltaTor extension: fragment the client's TLS ClientHello into several
++ * small TLS records before it reaches the wire.
++ *
++ * DPI middleboxes commonly parse the first TLS record (or the first TCP
++ * segment) to extract the SNI and fingerprint the handshake.  Splitting the
++ * ClientHello handshake message across multiple TLS records (each with its
++ * own 5-byte record header, preserving the original record version) means no
++ * single record contains the complete handshake or SNI.  The approach is
++ * modelled on patterniha's Xray finalmask fragment transport and Aether's
++ * ClientHello fragmentation:
++ *
++ *   - patterniha/Xray-core transport/internet/finalmask/fragment/conn.go
++ *     splits the first TLS record into independent records, preserving the
++ *     original record version, with no delay for the tlshello profile;
++ *   - Aether aether/src/fragment.rs splits the ClientHello into small chunks
++ *     (8-16 bytes) and can place a boundary inside the SNI.
++ *
++ * We split only the first client write, use no blocking sleep, and make the
++ * split a valid TLS record stream that the peer's TLS stack reassembles.
++ * The change is always on for client connections; no torrc option is added.
++ */
++
++/** Chunk lengths used to fragment the ClientHello handshake message, in
++ * order.  The last value is repeated until the message is fully split.  The
++ * 6/32 prefix is taken from patterniha's tlshello fragment profile; the
++ * 16-byte tail keeps the number of records (and write calls) modest while
++ * still cutting across the SNI. */
++static const size_t client_hello_frag_sizes[] = { 6, 32, 16 };
++
++/** Return the chunk length for the chunk at index <b>idx</b>. */
++static size_t
++client_hello_frag_chunk_size(size_t idx)
++{
++  const size_t n = ARRAY_LENGTH(client_hello_frag_sizes);
++  if (idx < n)
++    return client_hello_frag_sizes[idx];
++  return client_hello_frag_sizes[n - 1];
++}
++
++/** Read a big-endian 16-bit value from <b>p</b>. */
++static uint16_t
++client_hello_u16(const uint8_t *p)
++{
++  return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
++}
++
++/** Locate the SNI host_name inside a ClientHello record in <b>in</b>.
++ * Return 0 and set the byte range [*start_out, *end_out) on success, or -1
++ * if this is not a ClientHello or no SNI is present.  All offsets are
++ * relative to the start of the record. */
++static int
++client_hello_find_sni(const uint8_t *in, size_t len,
++                      size_t *start_out, size_t *end_out)
++{
++  size_t record_len, p, ext_end;
++
++  if (len < 5 + 4 + 2 + 32 + 1)
++    return -1;
++  if (in[0] != 0x16 || in[5] != 0x01)
++    return -1;
++
++  record_len = 5 + (size_t)client_hello_u16(in + 3);
++  if (record_len > len || record_len < 5 + 4 + 2 + 32 + 1)
++    return -1;
++
++  /* Skip record header (5), handshake header (4), legacy_version (2),
++   * random (32). */
++  p = 5 + 4 + 2 + 32;
++
++  /* session_id */
++  if (p + 1 > record_len)
++    return -1;
++  {
++    size_t sid_len = in[p];
++    p += 1;
++    if (sid_len > record_len - p)
++      return -1;
++    p += sid_len;
++  }
++
++  /* cipher_suites */
++  if (p + 2 > record_len)
++    return -1;
++  {
++    size_t cs_len = client_hello_u16(in + p);
++    p += 2;
++    if (cs_len > record_len - p)
++      return -1;
++    p += cs_len;
++  }
++
++  /* compression_methods */
++  if (p + 1 > record_len)
++    return -1;
++  {
++    size_t comp_len = in[p];
++    p += 1;
++    if (comp_len > record_len - p)
++      return -1;
++    p += comp_len;
++  }
++
++  /* extensions */
++  if (p + 2 > record_len)
++    return -1;
++  {
++    size_t ext_len = client_hello_u16(in + p);
++    p += 2;
++    if (ext_len > record_len - p)
++      return -1;
++    ext_end = p + ext_len;
++  }
++
++  while (p + 4 <= ext_end) {
++    uint16_t type = client_hello_u16(in + p);
++    uint16_t elen = client_hello_u16(in + p + 2);
++    p += 4;
++    if (elen > ext_end - p)
++      return -1;
++    if (type == 0x0000) { /* server_name */
++      size_t lp = p, list_end;
++      size_t list_len;
++      if (elen < 2)
++        return -1;
++      list_len = client_hello_u16(in + lp);
++      lp += 2;
++      if (list_len > elen - 2)
++        return -1;
++      list_end = lp + list_len;
++      while (lp + 3 <= list_end) {
++        uint8_t ntype = in[lp];
++        size_t nlen = client_hello_u16(in + lp + 1);
++        lp += 3;
++        if (nlen > list_end - lp)
++          return -1;
++        if (ntype == 0 && nlen > 0) {
++          *start_out = lp;
++          *end_out = lp + nlen;
++          return 0;
++        }
++        lp += nlen;
++      }
++      return -1;
++    }
++    p += elen;
++  }
++
++  return -1;
++}
++
++/** Split a TLS ClientHello record into several smaller TLS records.
++ *
++ * On success return 1, set *out to a newly allocated buffer and *out_len to
++ * its length.  On failure or when the input is not a complete ClientHello
++ * record return 0 and leave the output untouched; the caller should send the
++ * original bytes unchanged.
++ *
++ * The handshake bytes are copied verbatim; only the TLS record layer headers
++ * are added.  Any bytes after the first record are appended unchanged. */
++STATIC int
++tor_tls_fragment_client_hello(const uint8_t *in, size_t len,
++                              uint8_t **out, size_t *out_len)
++{
++  size_t record_len, body_len, sni_start = 0, sni_end = 0;
++  size_t from = 0, pos = 0, seg = 0;
++  int have_sni;
++  uint8_t *buf;
++
++  tor_assert(in);
++  tor_assert(out);
++  tor_assert(out_len);
++
++  if (len < 6 || in[0] != 0x16 || in[5] != 0x01)
++    return 0;
++
++  record_len = 5 + (size_t)client_hello_u16(in + 3);
++  if (record_len <= 5 || record_len > len)
++    return 0;
++  body_len = record_len - 5;
++
++  have_sni = (client_hello_find_sni(in, len, &sni_start, &sni_end) == 0);
++
++  /* Worst case: every body byte gets its own 5-byte record header. */
++  buf = tor_malloc(len + body_len * 5 + 16);
++
++  while (from < body_len) {
++    size_t chunk = client_hello_frag_chunk_size(seg++);
++    if (chunk > body_len - from)
++      chunk = body_len - from;
++
++    /* If the SNI would sit entirely inside this chunk, cut the chunk in the
++     * middle of the SNI instead so a record boundary falls inside it. */
++    if (have_sni && sni_start >= 5 && sni_end > sni_start) {
++      size_t sni_start_body = sni_start - 5;
++      size_t sni_mid_body = sni_start_body + (sni_end - sni_start) / 2;
++      if (from < sni_mid_body && from + chunk > sni_mid_body) {
++        chunk = sni_mid_body - from;
++        if (chunk == 0)
++          chunk = 1;
++      }
++    }
++    tor_assert(chunk > 0 && chunk <= body_len - from);
++
++    buf[pos++] = 0x16;
++    buf[pos++] = in[1];
++    buf[pos++] = in[2];
++    buf[pos++] = (uint8_t)(chunk >> 8);
++    buf[pos++] = (uint8_t)(chunk & 0xff);
++    memcpy(buf + pos, in + 5 + from, chunk);
++    pos += chunk;
++    from += chunk;
++  }
++
++  if (len > record_len) {
++    memcpy(buf + pos, in + record_len, len - record_len);
++    pos += len - record_len;
++  }
++
++  *out = buf;
++  *out_len = pos;
++  return 1;
++}
++
++/** State of the ClientHello-fragmenting BIO filter. */
++typedef enum {
++  HELLO_FRAG_IDLE = 0,
++  HELLO_FRAG_WRITING,
++  HELLO_FRAG_DONE
++} hello_frag_state_t;
++
++typedef struct tor_tls_hello_frag_bio_t {
++  hello_frag_state_t state;
++  uint8_t *pending;
++  size_t pending_len;
++  size_t pending_off;
++  /** Bytes left in the record currently being written, including its
++   * 5-byte TLS record header.  Zero means the next record starts at
++   * pending_off. */
++  size_t record_left;
++  size_t original_len;
++} tor_tls_hello_frag_bio_t;
++
++static BIO_METHOD *hello_frag_bio_method = NULL;
++
++static int
++hello_frag_bio_write(BIO *bio, const char *buf, int len)
++{
++  tor_tls_hello_frag_bio_t *st = BIO_get_data(bio);
++  BIO *next = BIO_next(bio);
++  int ret;
++
++  if (!st || !next || len <= 0)
++    return 0;
++
++  if (st->state == HELLO_FRAG_DONE) {
++    ret = BIO_write(next, buf, len);
++    if (ret <= 0)
++      BIO_copy_next_retry(bio);
++    return ret;
++  }
++
++  if (st->state == HELLO_FRAG_IDLE) {
++    uint8_t *frag = NULL;
++    size_t frag_len = 0;
++    if (tor_tls_fragment_client_hello((const uint8_t *)buf, (size_t)len,
++                                      &frag, &frag_len)) {
++      st->pending = frag;
++      st->pending_len = frag_len;
++      st->pending_off = 0;
++      st->record_left = 0;
++      st->original_len = (size_t)len;
++      st->state = HELLO_FRAG_WRITING;
++    } else {
++      /* Not a ClientHello (or not a complete record): leave TLS untouched. */
++      st->state = HELLO_FRAG_DONE;
++      ret = BIO_write(next, buf, len);
++      if (ret <= 0)
++        BIO_copy_next_retry(bio);
++      return ret;
++    }
++  }
++
++  tor_assert(st->state == HELLO_FRAG_WRITING);
++  while (st->pending_off < st->pending_len) {
++    size_t remaining = st->pending_len - st->pending_off;
++    size_t this_write;
++    if (st->record_left == 0) {
++      /* Write one TLS record per BIO_write() call, so the records reach the
++       * socket as separate writes instead of one coalesced blob. */
++      if (remaining >= 5) {
++        size_t rec_len = 5 + (((size_t)st->pending[st->pending_off + 3] << 8) |
++                              st->pending[st->pending_off + 4]);
++        if (rec_len >= 5 && rec_len <= remaining)
++          st->record_left = rec_len;
++      }
++      if (st->record_left == 0)
++        st->record_left = remaining;
++    }
++    this_write = st->record_left < remaining ? st->record_left : remaining;
++    {
++      int chunk = this_write > (size_t)INT_MAX ? INT_MAX : (int)this_write;
++      ret = BIO_write(next, st->pending + st->pending_off, chunk);
++    }
++    if (ret <= 0) {
++      BIO_copy_next_retry(bio);
++      if (!BIO_should_retry(bio)) {
++        /* A real socket error: drop the pending buffer. */
++        tor_free(st->pending);
++        st->pending = NULL;
++        st->pending_len = st->pending_off = 0;
++        st->record_left = 0;
++        st->state = HELLO_FRAG_DONE;
++      }
++      return -1;
++    }
++    st->pending_off += (size_t)ret;
++    if ((size_t)ret >= st->record_left)
++      st->record_left = 0;
++    else
++      st->record_left -= (size_t)ret;
++  }
++
++  {
++    size_t original_len = st->original_len;
++    tor_free(st->pending);
++    st->pending = NULL;
++    st->pending_len = st->pending_off = st->original_len = 0;
++    st->record_left = 0;
++    st->state = HELLO_FRAG_DONE;
++    return original_len > (size_t)INT_MAX ? INT_MAX : (int)original_len;
++  }
++}
++
++static int
++hello_frag_bio_read(BIO *bio, char *buf, int len)
++{
++  BIO *next = BIO_next(bio);
++  int ret;
++  if (!next)
++    return 0;
++  ret = BIO_read(next, buf, len);
++  if (ret <= 0)
++    BIO_copy_next_retry(bio);
++  return ret;
++}
++
++static long
++hello_frag_bio_ctrl(BIO *bio, int cmd, long num, void *ptr)
++{
++  tor_tls_hello_frag_bio_t *st = BIO_get_data(bio);
++  BIO *next = BIO_next(bio);
++  long ret = 0;
++
++  switch (cmd) {
++    case BIO_CTRL_FLUSH:
++      if (next)
++        ret = BIO_ctrl(next, cmd, num, ptr);
++      else
++        ret = 1;
++      break;
++    case BIO_CTRL_WPENDING:
++      if (st && st->state == HELLO_FRAG_WRITING &&
++          st->pending_len > st->pending_off) {
++        ret = (long)(st->pending_len - st->pending_off);
++      }
++      if (next)
++        ret += BIO_ctrl(next, cmd, num, ptr);
++      break;
++    case BIO_CTRL_PENDING:
++    case BIO_CTRL_EOF:
++      if (next)
++        ret = BIO_ctrl(next, cmd, num, ptr);
++      break;
++    case BIO_CTRL_SET_CLOSE:
++      BIO_set_shutdown(bio, (int)num);
++      if (next)
++        ret = BIO_ctrl(next, cmd, num, ptr);
++      else
++        ret = 1;
++      break;
++    case BIO_CTRL_GET_CLOSE:
++      ret = BIO_get_shutdown(bio);
++      break;
++    default:
++      if (next)
++        ret = BIO_ctrl(next, cmd, num, ptr);
++      break;
++  }
++  return ret;
++}
++
++static int
++hello_frag_bio_create(BIO *bio)
++{
++  tor_tls_hello_frag_bio_t *st;
++  BIO_set_init(bio, 0);
++  st = tor_malloc_zero(sizeof(*st));
++  BIO_set_data(bio, st);
++  BIO_set_init(bio, 1);
++  return 1;
++}
++
++static int
++hello_frag_bio_destroy(BIO *bio)
++{
++  tor_tls_hello_frag_bio_t *st;
++  if (!bio)
++    return 0;
++  st = BIO_get_data(bio);
++  if (st) {
++    tor_free(st->pending);
++    tor_free(st);
++    BIO_set_data(bio, NULL);
++  }
++  BIO_set_init(bio, 0);
++  return 1;
++}
++
++static BIO_METHOD *
++get_hello_frag_bio_method(void)
++{
++  if (!hello_frag_bio_method) {
++    int idx = BIO_get_new_index();
++    int type;
++    if (idx < 0)
++      return NULL;
++    type = idx | BIO_TYPE_SOURCE_SINK;
++    hello_frag_bio_method = BIO_meth_new(type,
++                                         "tor ClientHello fragment BIO");
++    if (!hello_frag_bio_method)
++      return NULL;
++    if (!BIO_meth_set_write(hello_frag_bio_method, hello_frag_bio_write) ||
++        !BIO_meth_set_read(hello_frag_bio_method, hello_frag_bio_read) ||
++        !BIO_meth_set_ctrl(hello_frag_bio_method, hello_frag_bio_ctrl) ||
++        !BIO_meth_set_create(hello_frag_bio_method, hello_frag_bio_create) ||
++        !BIO_meth_set_destroy(hello_frag_bio_method, hello_frag_bio_destroy)) {
++      BIO_meth_free(hello_frag_bio_method);
++      hello_frag_bio_method = NULL;
++      return NULL;
++    }
++  }
++  return hello_frag_bio_method;
++}
++
++/** Return the underlying socket BIO, skipping any filter/buffer BIOs that
++ * OpenSSL or DeltaTor may have placed in front of it. */
++static BIO *
++tor_tls_unwrap_bio(BIO *bio)
++{
++  int guard = 0;
++  while (bio && BIO_next(bio) &&
++         !(BIO_method_type(bio) & BIO_TYPE_DESCRIPTOR) &&
++         guard++ < 8) {
++    bio = BIO_next(bio);
++  }
++  return bio;
++}
++
+ /** Invoked when a TLS state changes: log the change at severity 'debug' */
+ void
+ tor_tls_debug_state_callback(const SSL *ssl, int type, int val)
+@@ -715,6 +1175,32 @@ tor_tls_new(tor_socket_t sock, int isServer)
+     tor_free(result);
+     goto err;
+   }
++  if (!isServer) {
++    /* DeltaTor: wrap client connections in a BIO that splits the first TLS
++     * ClientHello write into several small TLS records.  Disable Nagle so
++     * the small records go out promptly instead of waiting for delayed ACKs
++     * between writes. */
++    int nodelay = 1;
++    if (SOCKET_OK(sock)) {
++      (void) setsockopt(sock, IPPROTO_TCP, TCP_NODELAY,
++                        (const char *)&nodelay, sizeof(nodelay));
++    }
++    BIO_METHOD *frag_meth = get_hello_frag_bio_method();
++    BIO *frag_bio = frag_meth ? BIO_new(frag_meth) : NULL;
++    if (!frag_bio) {
++      tls_log_errors(NULL, LOG_WARN, LD_NET,
++                     "creating ClientHello fragment BIO");
++      BIO_free(bio);
++#ifdef SSL_set_tlsext_host_name
++      SSL_set_tlsext_host_name(result->ssl, NULL);
++#endif
++      SSL_free(result->ssl);
++      tor_free(result);
++      goto err;
++    }
++    BIO_push(frag_bio, bio);
++    bio = frag_bio;
++  }
+   {
+     int set_worked =
+       SSL_set_ex_data(result->ssl, tor_tls_object_ex_data_index, result);
+@@ -729,8 +1215,11 @@ tor_tls_new(tor_socket_t sock, int isServer)
+   result->state = TOR_TLS_ST_HANDSHAKE;
+   result->isServer = isServer;
+   result->wantwrite_n = 0;
+-  result->last_write_count = (unsigned long) BIO_number_written(bio);
+-  result->last_read_count = (unsigned long) BIO_number_read(bio);
++  {
++    BIO *raw_bio = tor_tls_unwrap_bio(bio);
++    result->last_write_count = (unsigned long) BIO_number_written(raw_bio);
++    result->last_read_count = (unsigned long) BIO_number_read(raw_bio);
++  }
+   if (result->last_write_count || result->last_read_count) {
+     log_warn(LD_NET, "Newly created BIO has read count %lu, write count %lu",
+              result->last_read_count, result->last_write_count);
+@@ -767,6 +1256,18 @@ tor_tls_release_socket(tor_tls_t *tls)
+   if (wbio && wbio != rbio) {
+     (void) BIO_set_close(wbio, BIO_NOCLOSE);
+   }
++  /* DeltaTor: when a fragmenting BIO wraps the socket, make sure the actual
++   * socket BIO is also told not to close the descriptor.  The filter's ctrl
++   * callback forwards SET_CLOSE, so BIO_set_close above has already done
++   * this; this explicit unwrap is belt-and-braces for safety. */
++  {
++    BIO *raw = tor_tls_unwrap_bio(rbio);
++    if (raw && raw != rbio)
++      (void) BIO_set_close(raw, BIO_NOCLOSE);
++    raw = tor_tls_unwrap_bio(wbio);
++    if (raw && raw != wbio)
++      (void) BIO_set_close(raw, BIO_NOCLOSE);
++  }
+ }
+ 
+ void
+@@ -964,20 +1465,14 @@ tor_tls_get_forced_write_size(tor_tls_t *tls)
+ void
+ tor_tls_get_n_raw_bytes(tor_tls_t *tls, size_t *n_read, size_t *n_written)
+ {
+-  BIO *wbio, *tmpbio;
++  BIO *wbio;
+   unsigned long r, w;
+-  r = (unsigned long) BIO_number_read(SSL_get_rbio(tls->ssl));
+-  /* We want the number of bytes actually for real written.  Unfortunately,
+-   * sometimes OpenSSL replaces the wbio on tls->ssl with a buffering bio,
+-   * which makes the answer turn out wrong.  Let's cope with that.  Note
+-   * that this approach will fail if we ever replace tls->ssl's BIOs with
+-   * buffering bios for reasons of our own.  As an alternative, we could
+-   * save the original BIO for  tls->ssl in the tor_tls_t structure, but
+-   * that would be tempting fate. */
+-  wbio = SSL_get_wbio(tls->ssl);
+-  if (BIO_method_type(wbio) == BIO_TYPE_BUFFER &&
+-        (tmpbio = BIO_next(wbio)) != NULL)
+-    wbio = tmpbio;
++  /* DeltaTor: skip any ClientHello fragmenting BIO (and any OpenSSL buffer
++   * BIO) so the counters belong to the actual socket BIO and include the
++   * bytes of all fragmented TLS records we put on the wire. */
++  r = (unsigned long) BIO_number_read(
++      tor_tls_unwrap_bio(SSL_get_rbio(tls->ssl)));
++  wbio = tor_tls_unwrap_bio(SSL_get_wbio(tls->ssl));
+   w = (unsigned long) BIO_number_written(wbio);
+ 
+   /* We are ok with letting these unsigned ints go "negative" here:
+diff --git a/src/test/test_tortls_openssl.c b/src/test/test_tortls_openssl.c
+index c54842d..04e1c57 100644
+--- a/src/test/test_tortls_openssl.c
++++ b/src/test/test_tortls_openssl.c
+@@ -1679,6 +1679,144 @@ test_tortls_cert_is_valid(void *ignored)
+   tor_x509_cert_free(scert);
+ }
+ 
++/* Append a big-endian 16-bit value to a test buffer. */
++static void
++test_put_u16(uint8_t *buf, size_t *pos, uint16_t v)
++{
++  buf[(*pos)++] = (uint8_t)(v >> 8);
++  buf[(*pos)++] = (uint8_t)(v & 0xff);
++}
++
++/* Build a minimal valid TLS 1.2 ClientHello record with the given SNI host. */
++static uint8_t *
++test_make_client_hello(const char *host, size_t *len_out)
++{
++  const size_t host_len = strlen(host);
++  uint8_t body[512];
++  uint8_t *record;
++  size_t b = 0, pos = 0;
++  size_t sni_list_len = 1 + 2 + host_len;
++  size_t sni_ext_len = 2 + sni_list_len;
++  size_t ext_total = 4 + sni_ext_len;
++  size_t hs_len;
++
++  body[b++] = 0x03; body[b++] = 0x03; /* legacy_version */
++  memset(body + b, 0x42, 32); b += 32; /* random */
++  body[b++] = 0; /* session_id_len */
++  test_put_u16(body, &b, 2); /* cipher_suites_len */
++  body[b++] = 0x13; body[b++] = 0x01;
++  body[b++] = 1; body[b++] = 0x00; /* compression_methods */
++  test_put_u16(body, &b, (uint16_t)ext_total);
++  test_put_u16(body, &b, 0x0000); /* server_name extension */
++  test_put_u16(body, &b, (uint16_t)sni_ext_len);
++  test_put_u16(body, &b, (uint16_t)sni_list_len);
++  body[b++] = 0; /* name_type = host_name */
++  test_put_u16(body, &b, (uint16_t)host_len);
++  memcpy(body + b, host, host_len); b += host_len;
++
++  hs_len = 4 + b; /* handshake header + body */
++  record = tor_malloc(5 + hs_len);
++  record[pos++] = 0x16; /* handshake */
++  record[pos++] = 0x03; record[pos++] = 0x01; /* record version */
++  test_put_u16(record, &pos, (uint16_t)hs_len);
++  record[pos++] = 0x01; /* ClientHello */
++  record[pos++] = (uint8_t)(b >> 16);
++  record[pos++] = (uint8_t)(b >> 8);
++  record[pos++] = (uint8_t)b;
++  memcpy(record + pos, body, b); pos += b;
++  tor_assert(pos == 5 + hs_len);
++  *len_out = pos;
++  return record;
++}
++
++static void
++test_tortls_fragment_client_hello(void *data)
++{
++  const char *host = "www.example.com";
++  const size_t host_len = strlen(host);
++  uint8_t *hello = NULL, *frag = NULL, *reassembled = NULL, *trailing = NULL;
++  uint8_t *frag2 = NULL;
++  size_t hello_len = 0, frag_len = 0, frag2_len = 0;
++  size_t pos = 0, body_off = 0, rec_count = 0;
++  size_t sni_off = 0, i;
++  int found_sni = 0;
++  (void)data;
++
++  hello = test_make_client_hello(host, &hello_len);
++  tt_int_op(tor_tls_fragment_client_hello(hello, hello_len,
++                                          &frag, &frag_len), OP_EQ, 1);
++  tt_assert(frag && frag_len > hello_len);
++  tt_assert(frag_len < hello_len + (hello_len - 5) * 5 + 32);
++
++  /* Find the SNI host in the original record. */
++  for (i = 0; i + host_len <= hello_len; ++i) {
++    if (!memcmp(hello + i, host, host_len)) {
++      sni_off = i;
++      found_sni = 1;
++      break;
++    }
++  }
++  tt_assert(found_sni);
++
++  reassembled = tor_malloc(hello_len);
++  while (pos + 5 <= frag_len) {
++    size_t rec_len;
++    tt_int_op(frag[pos], OP_EQ, 0x16);
++    tt_int_op(frag[pos + 1], OP_EQ, hello[1]);
++    tt_int_op(frag[pos + 2], OP_EQ, hello[2]);
++    rec_len = ((size_t)frag[pos + 3] << 8) | frag[pos + 4];
++    tt_assert(rec_len > 0);
++    tt_assert(pos + 5 + rec_len <= frag_len);
++    /* No single record may contain the whole SNI host. */
++    {
++      size_t abs_start = 5 + body_off;
++      size_t abs_end = abs_start + rec_len;
++      tt_assert(!(abs_start <= sni_off &&
++                  abs_end >= sni_off + host_len));
++    }
++    memcpy(reassembled + body_off, frag + pos + 5, rec_len);
++    body_off += rec_len;
++    pos += 5 + rec_len;
++    rec_count++;
++  }
++  tt_int_op(pos, OP_EQ, frag_len);
++  tt_int_op(rec_count, OP_GT, 2);
++  tt_int_op(body_off, OP_EQ, hello_len - 5);
++  tt_mem_op(reassembled, OP_EQ, hello + 5, hello_len - 5);
++
++  tor_free(frag); frag = NULL;
++
++  /* Trailing bytes after the first record must be preserved verbatim. */
++  trailing = tor_malloc(hello_len + 8);
++  memcpy(trailing, hello, hello_len);
++  memset(trailing + hello_len, 0xaa, 8);
++  tt_int_op(tor_tls_fragment_client_hello(trailing, hello_len + 8,
++                                          &frag2, &frag2_len), OP_EQ, 1);
++  tt_int_op(frag2_len, OP_EQ, frag_len + 8);
++  tt_mem_op(frag2 + frag2_len - 8, OP_EQ, trailing + hello_len, 8);
++
++  /* Non-ClientHello and truncated records must not be modified. */
++  {
++    const uint8_t appdata[] = { 0x17, 0x03, 0x03, 0x00, 0x01, 0x42 };
++    const uint8_t truncated[] = { 0x16, 0x03, 0x01, 0x00, 0x10, 0x01 };
++    uint8_t *out = NULL;
++    size_t out_len = 0;
++    tt_int_op(tor_tls_fragment_client_hello(appdata, sizeof(appdata),
++                                            &out, &out_len), OP_EQ, 0);
++    tt_ptr_op(out, OP_EQ, NULL);
++    tt_int_op(tor_tls_fragment_client_hello(truncated, sizeof(truncated),
++                                            &out, &out_len), OP_EQ, 0);
++    tt_ptr_op(out, OP_EQ, NULL);
++  }
++
++ done:
++  tor_free(hello);
++  tor_free(frag);
++  tor_free(frag2);
++  tor_free(trailing);
++  tor_free(reassembled);
++}
++
+ static void
+ test_tortls_context_init_one(void *ignored)
+ {
+@@ -1729,6 +1867,7 @@ struct testcase_t tortls_openssl_tests[] = {
+   INTRUSIVE_TEST_CASE(read, 0),
+   INTRUSIVE_TEST_CASE(server_info_callback, 0),
+   LOCAL_TEST_CASE(get_write_overhead_ratio, TT_FORK),
++  LOCAL_TEST_CASE(fragment_client_hello, TT_FORK),
+   LOCAL_TEST_CASE(is_server, 0),
+   INTRUSIVE_TEST_CASE(block_renegotiation, 0),
+   INTRUSIVE_TEST_CASE(unblock_renegotiation, 0),

@@ -2,7 +2,7 @@
 
 A patched build of **tor 0.4.9.16** with the DeltaTor conflux extensions: measured-throughput set selection, sliding-window probing, and speed tuning options that are all settable from `torrc`.
 
-This repository is **patches-only**. The pristine tor source lives in `tor-src/`, and CI applies the 44 patches in `patches/` on top of it before building:
+This repository is **patches-only**. The pristine tor source lives in `tor-src/`, and CI applies the 45 patches in `patches/` on top of it before building:
 
 - **Windows build** (`windows-build.yml`) — MSYS2/UCRT64
 - **Android build** (`android-build.yml`) — NDK cross-build
@@ -166,6 +166,7 @@ In short: 32 sets × 4 legs, mode **4** (measured throughput, proportional sprea
 - **Keep-alive spread** — SOCKS5 usernames equal to `deltator-keepalive` bypass the RTT filters and go to the set with the fewest cumulative streams, keeping every set exercised.
 - **Per-set accounting** — `total_streams`, `bytes_sent`, `bytes_recv` on each conflux object.
 - **Launch-budget refund** and **set rebuild after sole-leg close** — deliberate leg closes refund their launch slot and surviving sets relaunch/rebuild, so a long-lived client never exhausts its leg budget.
+- **TLS ClientHello fragmentation** — client TLS handshakes split the ClientHello into several small TLS records (with TCP_NODELAY) so DPI cannot parse the whole handshake/SNI in one record; always on, no torrc option.
 - **Plumbing next to `tor.exe`** — paths (DataDirectory, transports, GeoIP) resolve relative to the executable.
 
 ## Building
@@ -176,4 +177,4 @@ CI does the building; locally you can reproduce it by applying the patches to `t
 for p in patches/*.patch; do git apply --whitespace=nowarn "$p"; done
 ```
 
-The patches apply cleanly to pristine tor 0.4.9.16 (verified for all 44).
+The patches apply cleanly to pristine tor 0.4.9.16 (verified for all 45).
