@@ -14,19 +14,20 @@ index 7718c42..8849d3e 100644
  
  tor_tls_context_t *tor_tls_context_new(crypto_pk_t *identity,
 diff --git a/src/lib/tls/tortls_openssl.c b/src/lib/tls/tortls_openssl.c
-index 3023d8e..463341a 100644
+index 3023d8e..17576d6 100644
 --- a/src/lib/tls/tortls_openssl.c
 +++ b/src/lib/tls/tortls_openssl.c
-@@ -25,6 +25,8 @@
+@@ -25,6 +25,9 @@
     * <winsock.h> and mess things up, in at least some openssl versions. */
    #include <winsock2.h>
    #include <ws2tcpip.h>
 +#else
++  #include <netinet/in.h>
 +  #include <netinet/tcp.h>
  #endif /* defined(_WIN32) */
  
  #include "lib/crypt_ops/crypto_cipher.h"
-@@ -630,6 +632,464 @@ tor_tls_context_new(crypto_pk_t *identity, unsigned int key_lifetime,
+@@ -630,6 +633,464 @@ tor_tls_context_new(crypto_pk_t *identity, unsigned int key_lifetime,
    return NULL;
  }
  
@@ -491,7 +492,7 @@ index 3023d8e..463341a 100644
  /** Invoked when a TLS state changes: log the change at severity 'debug' */
  void
  tor_tls_debug_state_callback(const SSL *ssl, int type, int val)
-@@ -715,6 +1175,32 @@ tor_tls_new(tor_socket_t sock, int isServer)
+@@ -715,6 +1176,32 @@ tor_tls_new(tor_socket_t sock, int isServer)
      tor_free(result);
      goto err;
    }
@@ -524,7 +525,7 @@ index 3023d8e..463341a 100644
    {
      int set_worked =
        SSL_set_ex_data(result->ssl, tor_tls_object_ex_data_index, result);
-@@ -729,8 +1215,11 @@ tor_tls_new(tor_socket_t sock, int isServer)
+@@ -729,8 +1216,11 @@ tor_tls_new(tor_socket_t sock, int isServer)
    result->state = TOR_TLS_ST_HANDSHAKE;
    result->isServer = isServer;
    result->wantwrite_n = 0;
@@ -538,7 +539,7 @@ index 3023d8e..463341a 100644
    if (result->last_write_count || result->last_read_count) {
      log_warn(LD_NET, "Newly created BIO has read count %lu, write count %lu",
               result->last_read_count, result->last_write_count);
-@@ -767,6 +1256,18 @@ tor_tls_release_socket(tor_tls_t *tls)
+@@ -767,6 +1257,18 @@ tor_tls_release_socket(tor_tls_t *tls)
    if (wbio && wbio != rbio) {
      (void) BIO_set_close(wbio, BIO_NOCLOSE);
    }
@@ -557,7 +558,7 @@ index 3023d8e..463341a 100644
  }
  
  void
-@@ -964,20 +1465,14 @@ tor_tls_get_forced_write_size(tor_tls_t *tls)
+@@ -964,20 +1466,14 @@ tor_tls_get_forced_write_size(tor_tls_t *tls)
  void
  tor_tls_get_n_raw_bytes(tor_tls_t *tls, size_t *n_read, size_t *n_written)
  {
