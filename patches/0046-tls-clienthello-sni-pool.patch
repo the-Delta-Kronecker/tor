@@ -1,0 +1,141 @@
+diff --git a/src/lib/tls/tortls_internal.h b/src/lib/tls/tortls_internal.h
+index 8849d3e..a138c1d 100644
+--- a/src/lib/tls/tortls_internal.h
++++ b/src/lib/tls/tortls_internal.h
+@@ -20,6 +20,7 @@ int tor_tls_get_error(tor_tls_t *tls, int r, int extra,
+ #ifdef TOR_UNIT_TESTS
+ int tor_tls_fragment_client_hello(const uint8_t *in, size_t len,
+                                   uint8_t **out, size_t *out_len);
++const char *tor_tls_choose_client_hello_sni(void);
+ #endif
+ #endif
+ 
+diff --git a/src/lib/tls/tortls_openssl.c b/src/lib/tls/tortls_openssl.c
+index 17576d6..985eca4 100644
+--- a/src/lib/tls/tortls_openssl.c
++++ b/src/lib/tls/tortls_openssl.c
+@@ -1091,6 +1091,35 @@ tor_tls_unwrap_bio(BIO *bio)
+   return bio;
+ }
+ 
++/* DeltaTor extension: common, widely-whitelisted SNIs used instead of a
++ * random www.<random>.com hostname in the client ClientHello.
++ *
++ * Tor relays ignore the TLS SNI and no traffic is sent to these domains; the
++ * value only changes what a DPI middlebox sees in the first TLS record.  The
++ * pool is inspired by Aether's sni::POOL and the fronting names used in
++ * patterniha's Xray configs. */
++static const char *const client_hello_sni_pool[] = {
++  "www.microsoft.com",
++  "www.apple.com",
++  "www.google.com",
++  "www.amazon.com",
++  "www.bing.com",
++  "www.github.com",
++  "cdn.jsdelivr.net",
++  "auth.vercel.com",
++  "www.cloudflare.com",
++  "www.python.org",
++  "www.khanacademy.org",
++};
++
++/** Return a random SNI from the built-in common-domain pool. */
++STATIC const char *
++tor_tls_choose_client_hello_sni(void)
++{
++  const uint64_t n = ARRAY_LENGTH(client_hello_sni_pool);
++  return client_hello_sni_pool[crypto_rand_uint64(n)];
++}
++
+ /** Invoked when a TLS state changes: log the change at severity 'debug' */
+ void
+ tor_tls_debug_state_callback(const SSL *ssl, int type, int val)
+@@ -1121,11 +1150,12 @@ tor_tls_new(tor_socket_t sock, int isServer)
+   }
+ 
+ #ifdef SSL_set_tlsext_host_name
+-  /* Browsers use the TLS hostname extension, so we should too. */
++  /* Browsers use the TLS hostname extension, so we should too.  DeltaTor:
++   * use a random name from the common-domain pool instead of a random
++   * www.<random>.com hostname, so DPI sees a plausible whitelisted SNI. */
+   if (!isServer) {
+-    char *fake_hostname = crypto_random_hostname(4,25, "www.",".com");
++    const char *fake_hostname = tor_tls_choose_client_hello_sni();
+     SSL_set_tlsext_host_name(result->ssl, fake_hostname);
+-    tor_free(fake_hostname);
+   }
+ #endif /* defined(SSL_set_tlsext_host_name) */
+ 
+diff --git a/src/test/test_tortls_openssl.c b/src/test/test_tortls_openssl.c
+index 04e1c57..e240b5f 100644
+--- a/src/test/test_tortls_openssl.c
++++ b/src/test/test_tortls_openssl.c
+@@ -1817,6 +1817,60 @@ test_tortls_fragment_client_hello(void *data)
+   tor_free(reassembled);
+ }
+ 
++static void
++test_tortls_choose_client_hello_sni(void *data)
++{
++  static const char *const expected[] = {
++    "www.microsoft.com",
++    "www.apple.com",
++    "www.google.com",
++    "www.amazon.com",
++    "www.bing.com",
++    "www.github.com",
++    "cdn.jsdelivr.net",
++    "auth.vercel.com",
++    "www.cloudflare.com",
++    "www.python.org",
++    "www.khanacademy.org",
++  };
++  size_t counts[ARRAY_LENGTH(expected)];
++  size_t i, j;
++  (void)data;
++
++  memset(counts, 0, sizeof(counts));
++  for (i = 0; i < 2000; ++i) {
++    const char *sni = tor_tls_choose_client_hello_sni();
++    size_t len;
++    int found = 0;
++    tt_assert(sni);
++    len = strlen(sni);
++    tt_assert(len >= 1 && len <= 253);
++    for (j = 0; j < len; ++j) {
++      char c = sni[j];
++      tt_assert((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
++                c == '.' || c == '-');
++    }
++    tt_assert(sni[0] != '.' && sni[0] != '-');
++    tt_assert(sni[len - 1] != '.' && sni[len - 1] != '-');
++    tt_assert(!strstr(sni, ".."));
++    tt_assert(strcmp(sni, "www.reddit.com") != 0);
++    for (j = 0; j < ARRAY_LENGTH(expected); ++j) {
++      if (!strcmp(sni, expected[j])) {
++        counts[j]++;
++        found = 1;
++        break;
++      }
++    }
++    tt_assert(found);
++  }
++  for (j = 0; j < ARRAY_LENGTH(expected); ++j) {
++    tt_assert(counts[j] > 0);
++  }
++
++ done:
++  ;
++}
++
+ static void
+ test_tortls_context_init_one(void *ignored)
+ {
+@@ -1868,6 +1922,7 @@ struct testcase_t tortls_openssl_tests[] = {
+   INTRUSIVE_TEST_CASE(server_info_callback, 0),
+   LOCAL_TEST_CASE(get_write_overhead_ratio, TT_FORK),
+   LOCAL_TEST_CASE(fragment_client_hello, TT_FORK),
++  LOCAL_TEST_CASE(choose_client_hello_sni, TT_FORK),
+   LOCAL_TEST_CASE(is_server, 0),
+   INTRUSIVE_TEST_CASE(block_renegotiation, 0),
+   INTRUSIVE_TEST_CASE(unblock_renegotiation, 0),
