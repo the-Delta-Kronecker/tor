@@ -59,9 +59,9 @@ SocksTimeout 30
 # traffic (until it fades out). Mode 6 is the hybrid: it behaves exactly like
 # mode 4 until every set's window is full, then exactly like mode 5 (fastest
 # set only).
-# Raising
-# ConfluxProbeInterval to 60 makes selection adapt more slowly but is otherwise
-# free: measurement reuses the traffic you already send, it adds no downloads.
+# ConfluxProbeInterval is the measurement window length: larger values smooth
+# over longer history, smaller values adapt faster. Measurement reuses the
+# traffic you already send; it adds no extra downloads.
 ConfluxNumSets 32
 ConfluxNumLinkedSets 32
 ConfluxNumLegs 4
@@ -83,7 +83,8 @@ ConfluxProbeMinBytes 8192
 # file, use a target such as:
 #   Log [confluxmthr]notice file conflux-probe.log
 ConfluxProbeLog 0
-# RTT filters apply only to modes 2/3; modes 4/5/6 ignore them.
+# RTT filters apply to modes 0-3 (keep-alive streams bypass them); modes
+# 4/5/6 ignore them so every set keeps being measured.
 # ConfluxSetRttPct 25
 # With more than two legs per set (ConfluxNumLegs above), upstream's conflux
 # scheduler wants cfx_drain_pct 100 so a leg can be switched away from as soon

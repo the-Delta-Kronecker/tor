@@ -2,7 +2,7 @@
 
 A patched build of **tor 0.4.9.16** with the DeltaTor conflux extensions: measured-throughput set selection, sliding-window probing, and speed tuning options that are all settable from `torrc`.
 
-This repository is **patches-only**. The pristine tor source lives in `tor-src/`, and CI applies the 50 patches in `patches/` on top of it before building:
+This repository is **patches-only**. The pristine tor source lives in `tor-src/`, and CI applies the 51 patches in `patches/` on top of it before building:
 
 - **Windows build** (`windows-build.yml`) — MSYS2/UCRT64
 - **Android build** (`android-build.yml`) — NDK cross-build
@@ -29,7 +29,7 @@ Every parameter below is validated in `src/app/config/config.c`. Unless stated o
 | `ConfluxLowExitThreshold` | 0–100 % | 0 (consensus) | Exit-support ratio below which only one prebuilt set is built; `1` keeps the full pool |
 | `ConfluxMaxOooqBytes` | ≥ 0 bytes | 0 (consensus) | Max bytes buffered per conflux out-of-order queue before the set is closed |
 | `ConfluxMaxUnlinkedLegRetry` | 0–255 | 0 (consensus) | Max retries for an unlinked leg before the set gives up |
-| `ConfluxMaxLegsSet` | 0–255 | 0 (consensus) | Max legs a set may link with; `ConfluxNumLegs` is clamped to it |
+| `ConfluxMaxLegsSet` | 0 or 3–255 | 0 (consensus) | Max legs a set may link with; `ConfluxNumLegs` is clamped to it |
 
 **`ConfluxSetSelection` modes:**
 
@@ -43,29 +43,29 @@ Every parameter below is validated in `src/app/config/config.c`. Unless stated o
 | 5 | **Measured-throughput-fastest** — same measurement, but *every* new stream goes to the single fastest set (no exploration) |
 | 6 | **Hybrid** — behaves exactly like 4 until every set's window is full, then exactly like 5 |
 
-Modes 4/5/6 ignore the RTT filters (`ConfluxSetRttMax`/`ConfluxSetRttPct`); those still apply in modes 2/3.
+Modes 4/5/6 ignore the RTT filters (`ConfluxSetRttMax`/`ConfluxSetRttPct`); those still apply in modes 0–3 (keep-alive streams bypass them in every mode). The RTT max filter never empties the candidate list: if every set is at/above the threshold, all candidates are kept.
 
 ### Sliding-window probing (modes 4, 5, 6)
 
-Throughput is measured as **payload bytes sent + received in a sliding window**: only RELAY_DATA payload is counted (not control cells), and a set's speed is the bytes it exchanged in the last `ConfluxProbeInterval` seconds divided by the effective window length (the elapsed time until the first full window, then the full window). All window time uses a monotonic clock. The window slides on a timer aligned to bucket boundaries at `ConfluxProbeWarmupInterval` granularity (even while the client is idle), and bytes counted between two refreshes are spread evenly over the buckets they belong to. The timer disarms itself when the measured policy is inactive or there are no client sets.
+Throughput is measured as **payload bytes sent + received in a sliding window**: only RELAY_DATA payload is counted (not control cells), and a set's speed is the bytes it exchanged in the last `ConfluxProbeInterval` seconds divided by the effective window length (the elapsed time until the first full window, then the full window). All window time uses a monotonic clock. The window slides on a timer aligned to bucket boundaries at `ConfluxProbeWarmupInterval` granularity (even while the client is idle), and bytes counted between two refreshes are spread evenly over the buckets they belong to. The timer disarms itself when the measured policy is inactive or there are no client sets, and it skips a recovery unlinked set whose conflux object was already updated through its linked set in the same tick.
 
 | Parameter | Range | Default | Meaning |
 |---|---|---|---|
 | `ConfluxProbeInterval` | 0–3600 s | 0 → **30** | Length of the sliding window. **Shipped value: `120`** |
-| `ConfluxProbeWarmupInterval` | 0–3600 s | 0 → single bucket | Bucket/refresh granularity inside the window: the window is recomputed once per bucket on a timer, so ranking changes even while idle. **0 = one bucket covering the whole window** (no intermediate refresh). A value larger than the interval is treated as the whole window. **Shipped value: `2`** |
+| `ConfluxProbeWarmupInterval` | 0–3600 s | 0 → single bucket | Bucket/refresh granularity inside the window: the window is recomputed once per bucket on a timer, so ranking changes even while idle. **0 = one bucket covering the whole window** (no intermediate refresh). A value larger than the interval is treated as the whole window. If the interval is not a multiple of the bucket length, the effective window is rounded down to whole buckets so it never exceeds `ConfluxProbeInterval`. **Shipped value: `2`** |
 | `ConfluxProbeMinBytes` | 0-100000000 | 0 → **32768** | Minimum payload bytes in the window before a set's estimate is used; **below this the set counts as 0 B/s**. **Shipped value: `8192`** |
 | `ConfluxProbeLog` | 0–3 | 0 | Diagnostics for the `confluxmthr` domain: `0` off, `1` log the mechanism (candidate tables only when they change), `2` log *only* those lines (all other tor log lines suppressed, errors kept), `3` quiet — a summary line per minute. Lines can be routed with e.g. `Log [confluxmthr]notice file conflux-probe.log`. **Shipped value: `0`** |
 
-Bucket geometry: `tick = warmup` if `0 < warmup ≤ interval`, else `tick = interval` (so `warmup = 0` ⇒ a single bucket). The ring is capped at 1024 buckets — beyond that the buckets are widened instead of allocating more memory.
+Bucket geometry: `tick = warmup` if `0 < warmup ≤ interval`, else `tick = interval` (so `warmup = 0` ⇒ a single bucket); the slot count is `interval / tick` (rounded down), so the ring's actual span never exceeds `ConfluxProbeInterval`. The ring is capped at 1024 buckets — beyond that the buckets are widened instead of allocating more memory.
 
 ### Circuit and connection buffering
 
 | Parameter | Range | Default | Meaning |
 |---|---|---|---|
 | `CircuitCellQueueHigh` | 0–1000 cells | 0 (consensus) | Circuit cell-queue high watermark. **Shipped: `1000`** |
-| `CircuitCellQueueLow` | 0–1000 cells | 0 (consensus) | Circuit cell-queue low watermark. **Shipped: `64`** |
+| `CircuitCellQueueLow` | 0–1000 cells | 0 (consensus) | Circuit cell-queue low watermark; must be below `CircuitCellQueueHigh` when both are set. **Shipped: `64`** |
 | `OrConnHighWater` | ≥ 0 bytes | 0 (consensus) | OR-connection outbuf high watermark. **Shipped: `262144`** |
-| `OrConnLowWater` | ≥ 0 bytes | 0 (consensus) | OR-connection outbuf low watermark. **Shipped: `32768`** |
+| `OrConnLowWater` | ≥ 0 bytes | 0 (consensus) | OR-connection outbuf low watermark; must be below `OrConnHighWater` when both are set. **Shipped: `32768`** |
 | `MaxPendingTasksPerCPU` | ≥ 0 | 0 (consensus) | Max CPU-worker crypto tasks queued per CPU. **Shipped: `128`** |
 
 ### Congestion control — congestion window
@@ -84,8 +84,8 @@ Bucket geometry: `tick = warmup` if `0 < warmup ≤ interval`, else `tick = inte
 |---|---|---|---|
 | `CongestionControlBweMin` | 0–20 SENDMEs | 0 (consensus) | Start bandwidth estimation sooner/later. **Shipped: `1`** |
 | `CongestionControlEwmaCwndPct` | 0–255 % | 0 (consensus) | Smoothing across congestion windows of ACKs. **Shipped: `70`** |
-| `CongestionControlEwmaMax` | ≥ 0 | 0 (consensus) | Max smoothing windows. **Shipped: `15`** |
-| `CongestionControlEwmaSs` | ≥ 0 | 0 (consensus) | Smoothing in slow start |
+| `CongestionControlEwmaMax` | 0–255 | 0 (consensus) | Max smoothing windows. **Shipped: `15`** |
+| `CongestionControlEwmaSs` | 0–255 | 0 (consensus) | Smoothing in slow start |
 | `CongestionControlRttResetPct` | 0–100 % | 0 (consensus) | RTT-reset threshold percent |
 
 ### Congestion control — edge flow control (XOFF/XON)
@@ -181,4 +181,4 @@ CI does the building; locally you can reproduce it by applying the patches to `t
 for p in patches/*.patch; do git apply --whitespace=nowarn "$p"; done
 ```
 
-The patches apply cleanly to pristine tor 0.4.9.16 (verified for all 50).
+The patches apply cleanly to pristine tor 0.4.9.16 (verified for all 51).

@@ -1,0 +1,572 @@
+diff --git a/doc/DELTATOR-CHANGES.md b/doc/DELTATOR-CHANGES.md
+index 268be19..690c77a 100644
+--- a/doc/DELTATOR-CHANGES.md
++++ b/doc/DELTATOR-CHANGES.md
+@@ -1,6 +1,6 @@
+-# DeltaTor modifications to tor 0.4.9.11
++# DeltaTor modifications to tor 0.4.9.16
+ 
+-This tree is the official tor 0.4.9.11 release source plus the DeltaTor
++This tree is the official tor 0.4.9.16 release source plus the DeltaTor
+ conflux extensions listed below. Everything else is untouched upstream
+ code, so this file is the single place documenting where DeltaTor deviates.
+ 
+@@ -14,12 +14,12 @@ All options are validated in `src/app/config/config.c` and documented in
+ | `ConfluxNumSets` | 0-32 | Sets kept alive; overrides consensus `cfx_max_prebuilt_set`/`cfx_max_linked_set` |
+ | `ConfluxNumLegs` | 0-16 | Legs built per set; overrides consensus `cfx_num_legs_set` |
+ | `ConfluxNumLinkedSets` | 0-32 | Ceiling on *linked* sets; binds only when below `ConfluxNumSets` |
+-| `ConfluxSetSelection` | 0-6 | Set pick policy for new streams: first / round-robin / least-streams / fastest / measured-throughput / measured-throughput-fastest (every new stream to the fastest measured set) / hybrid (measured-throughput until every set's window is full, then fastest only) |
+-| `ConfluxSetRttMax` | >= 0 ms | Skip sets whose best-leg RTT is at/above this (never empties the candidate list) |
+-| `ConfluxSetRttPct` | 0-100 % | Restrict new streams to the best N% of sets by RTT (keeps at least one set) |
+-| `ConfluxProbeInterval` | 0-3600 s | Length of the sliding measurement window for `ConfluxSetSelection 4`, `5` and `6`: a set's throughput is the bytes it delivered in the last N seconds divided by N (0 = 30 s) |
+-| `ConfluxProbeMinBytes` | >= 0 bytes | Minimum delivered bytes in the window before a set's throughput estimate is used; below it the set counts as 0 B/s (0 = 32768) |
+-| `ConfluxProbeWarmupInterval` | 0-3600 s | Refresh interval of the sliding window for `ConfluxSetSelection 4`, `5` and `6`: the last `ConfluxProbeInterval` seconds are split into buckets of this length and the window is recomputed once per bucket on a timer, so ranking changes even while idle (0 = one bucket covering the whole window) |
++| `ConfluxSetSelection` | 0-6 | Set pick policy for new streams: first / round-robin / least-streams / fastest / measured-throughput / measured-throughput-fastest (every new stream to the fastest measured set) / hybrid (measured-throughput until every set's window is full, then fastest only). Mode 4 spends 50% of new streams on the least-used set while any set is unmeasured, then 15% once all are measured, and spreads the rest in proportion to measured payload throughput (sent + received). |
++| `ConfluxSetRttMax` | >= 0 ms | Skip sets whose best-leg RTT is at/above this (never empties the candidate list; ignored by measured modes 4/5/6 and keep-alive streams) |
++| `ConfluxSetRttPct` | 0-100 % | Restrict new streams to the best N% of sets by RTT (keeps at least one set; ignored by measured modes 4/5/6 and keep-alive streams) |
++| `ConfluxProbeInterval` | 0-3600 s | Length of the sliding measurement window for `ConfluxSetSelection 4`, `5` and `6`: a set's throughput is the payload bytes it sent and received in the last N seconds divided by the effective window length (0 = 30 s). All window timing uses a monotonic clock. |
++| `ConfluxProbeMinBytes` | >= 0 bytes | Minimum payload bytes sent + received in the window before a set's throughput estimate is used; below it the set counts as 0 B/s (mode 4 still explores it) (0 = 32768) |
++| `ConfluxProbeWarmupInterval` | 0-3600 s | Refresh interval of the sliding window for `ConfluxSetSelection 4`, `5` and `6`: the last `ConfluxProbeInterval` seconds are split into buckets of this length and the window is recomputed once per bucket on a timer aligned to bucket boundaries, so ranking changes even while idle (0 = one bucket covering the whole window). If the interval is not a multiple of the bucket length, the effective window is rounded down to whole buckets. |
+ | `ConfluxProbeLog` | 0-3 | Diagnostics for the measured-throughput selection (4, 5 and 6): 0 = off, 1 = log the mechanism (unchanged candidate tables are collapsed to one line), 2 = log only the mechanism (suppress tor's other log lines; errors kept), 3 = quiet: only a summary line per minute |
+ | `ConfluxDrainPct` | 0-255 | Leg drain percent before a leg switch is allowed; 100 lets a leg be swapped as soon as its in-flight data drains |
+ | `ConfluxLowExitThreshold` | 0-100 % | Exit-support ratio below which only one prebuilt set is built; 1 keeps the full ConfluxNumSets pool |
+@@ -73,9 +73,12 @@ exercising every set regardless of the user's selection policy.
+ ## Per-set accounting
+ 
+ New fields on `conflux_t` (`src/core/or/conflux_st.h`): `total_streams`,
+-`bytes_sent`, `bytes_recv`. Updated from `circuituse.c`
+-(`link_apconn_to_circ()`, `circuit_sent_valid_data()`,
+-`circuit_read_valid_data()`).
++`bytes_sent`, `bytes_recv`. `total_streams` is updated from `circuituse.c`
++(`link_apconn_to_circ()`). `bytes_sent`/`bytes_recv` count only
++`RELAY_COMMAND_DATA` payload cells (never control cells such as SENDME,
++padding or CONFLUX_LINKED) and are updated from `relay.c` via
++`conflux_note_sent_data()`/`conflux_note_recv_data()` once the cell is
++actually queued/delivered.
+ 
+ ## Launch-budget refund for deliberate closes
+ 
+@@ -95,3 +98,23 @@ leg when a set survives a deliberate close, and rebuilds the whole set with
+ the same nonce when its last leg was closed deliberately. The conflux
+ object ownership handoff to/from the unlinked pool is preserved to avoid
+ double-free (see comments at the site).
++
++## TLS / DPI-bypass extensions
++
++All of these apply to client TLS connections only (server behaviour is
++unchanged) and have no torrc option:
++
++- **ClientHello fragmentation** (`tortls_openssl.c`): the first TLS
++  ClientHello record is split into several small TLS records (6-byte and
++  32-byte prefix, then random 16-32 byte chunks, with a boundary forced
++  inside the SNI host name) and `TCP_NODELAY` is enabled so the small
++  records leave promptly.
++- **SNI pool**: the client sends a random SNI from a built-in pool of common
++  domains instead of a random `www.<random>.com` host.
++- **Chrome-like fingerprint**: Chrome-like TLS 1.2/1.3 cipher lists,
++  groups, ALPN (`h2`, `http/1.1`), signature algorithms and an OCSP status
++  request are configured for client contexts.
++- **GREASE / padding**: two custom OpenSSL client extensions (types `0x2a2a`
++  and `0x4a4a`) add a random 256-512 byte padding payload and a random 1-32
++  byte second GREASE payload, included in the handshake transcript by
++  OpenSSL itself.
+diff --git a/doc/man/tor.1.txt b/doc/man/tor.1.txt
+index 039782c..c1f7a68 100644
+--- a/doc/man/tor.1.txt
++++ b/doc/man/tor.1.txt
+@@ -395,66 +395,75 @@ forward slash (/) in the configuration file and on the command line.
+     DeltaTor extension: policy used when attaching a new stream to a conflux
+     set. 0 = first acceptable set, 1 = round-robin across sets,
+     2 = set with fewest streams, 3 = set with lowest best-leg RTT,
+-    4 = weighted by each set's measured real download throughput, 5 = the set
+-    with the highest measured real download throughput only, 6 = hybrid: mode 4
++    4 = weighted by each set's measured real payload throughput, 5 = the set
++    with the highest measured real payload throughput only, 6 = hybrid: mode 4
+     until every set's measurement window is full, then mode 5. Modes 4, 5 and 6
+-    all measure each set the same way: the bytes the set delivered in the last
+-    ConfluxProbeInterval seconds, refreshed every ConfluxProbeWarmupInterval
+-    seconds (see those options). Mode 4 spreads new streams in proportion to that
+-    measured throughput, with a built-in 10% floor so no set is starved and every
+-    set keeps getting the real traffic needed to stay measurable. Mode 5 has no
+-    floor and no weighted spread: every new stream goes to the current fastest
+-    set, so that set keeps all the traffic. Mode 6 starts out exactly like mode 4
+-    and switches to mode 5 once every candidate set has a full
+-    ConfluxProbeInterval of history, which normally happens one
+-    ConfluxProbeInterval after the sets appear. Until any set has a measurement
+-    (all sets at 0 B/s, for example just after startup) modes 5 and 6 spread new
+-    streams uniformly at random so every set is sampled and a fastest one can be
+-    found. In all measured modes the measurement ignores the
+-    ConfluxSetRttMax/ConfluxSetRttPct filters so all sets get sampled.
+-    Valid range: 0-6. (Default: 1)
++    all measure each set the same way: the payload bytes (RELAY_DATA, sent plus
++    received) the set exchanged in the last ConfluxProbeInterval seconds,
++    refreshed every ConfluxProbeWarmupInterval seconds on a monotonic-clock
++    timer (see those options). Mode 4 spends 50% of new streams on the
++    least-used set while any candidate set is unmeasured, and 15% once every
++    set has a measurement; the remaining streams are distributed in proportion
++    to each set's measured throughput. This adaptive exploration replaces the
++    old fixed floor, so zero/unmeasured sets are sampled without diluting the
++    fast sets with a fixed per-set weight. Mode 5 has no exploration and no
++    weighted spread: every new stream goes to the current fastest set, so that
++    set keeps all the traffic. Mode 6 starts out like mode 4 and switches to
++    mode 5 once every candidate set has a full ConfluxProbeInterval of history,
++    which normally happens one ConfluxProbeInterval after the sets appear.
++    Until any set has a measurement (all sets at 0 B/s, for example just after
++    startup) modes 5 and 6 spread new streams uniformly at random so every set
++    is sampled and a fastest one can be found. In all measured modes the
++    measurement ignores the ConfluxSetRttMax/ConfluxSetRttPct filters so all
++    sets get sampled. Valid range: 0-6. (Default: 1)
+ 
+ [[ConfluxSetRttMax]] **ConfluxSetRttMax** __NUM__::
+     DeltaTor extension: slow-set failover. When attaching a new stream, sets
+     whose best-leg RTT is at or above this many milliseconds are skipped,
+-    unless every set is slow (a stream is never left unattached). 0 disables
+-    the filter. Must be >= 0. (Default: 0)
++    unless every set is slow (a stream is never left unattached). Ignored by
++    ConfluxSetSelection 4/5/6 and by keep-alive streams. 0 disables the filter.
++    Must be >= 0. (Default: 0)
+ 
+ [[ConfluxSetRttPct]] **ConfluxSetRttPct** __NUM__::
+     DeltaTor extension: when attaching a new stream, restrict candidates to the
+     best (lowest best-leg RTT) this-many percent of sets; always keeps at
+-    least one set. Applied after ConfluxSetRttMax. 0 disables the filter.
++    least one set. Applied after ConfluxSetRttMax. Ignored by
++    ConfluxSetSelection 4/5/6 and by keep-alive streams. 0 disables the filter.
+     Valid range: 0-100. (Default: 0)
+ 
+ [[ConfluxProbeInterval]] **ConfluxProbeInterval** __NUM__::
+     DeltaTor extension: length, in seconds, of the measurement window used by
+-    ConfluxSetSelection 4, 5 and 6. Each set's throughput is the number of bytes
+-    it delivered in the last this-many seconds divided by the window length, so
+-    recent traffic dominates and a set that stops receiving traffic fades out of
+-    the window instead of being remembered. The window slides: it is refreshed
+-    every ConfluxProbeWarmupInterval seconds on a timer, so it keeps turning over
+-    even while no new stream is placed. 0 uses the internal default of 30.
+-    Valid range: 0-3600. (Default: 0)
++    ConfluxSetSelection 4, 5 and 6. Each set's throughput is the payload bytes
++    (sent plus received) it exchanged in the last this-many seconds divided by
++    the effective window length, so recent traffic dominates and a set that
++    stops receiving traffic fades out of the window instead of being remembered.
++    The window slides on a monotonic-clock timer aligned to bucket boundaries,
++    so it keeps turning over even while no new stream is placed. If the window
++    is not a multiple of the bucket length, the effective window is rounded
++    down to whole buckets. 0 uses the internal default of 30. Valid range:
++    0-3600. (Default: 0)
+ 
+ [[ConfluxProbeWarmupInterval]] **ConfluxProbeWarmupInterval** __NUM__::
+     DeltaTor extension: refresh interval, in seconds, of the sliding measurement
+     window used by ConfluxSetSelection 4, 5 and 6. The last
+     ConfluxProbeInterval seconds are divided into buckets of this length and the
+     window (the bytes in all of its buckets) is recomputed once per bucket on a
+-    timer, so the weights and ranking are updated at this granularity even while
+-    the client is idle. Bytes counted between two refreshes are spread evenly
+-    over the buckets they belong to, so a long gap does not get credited to a
+-    single bucket. A smaller value reacts faster but is noisier. 0 disables the
+-    split and uses a single bucket covering the whole window, so nothing changes
+-    until the window turns over. A value larger than ConfluxProbeInterval is
+-    treated as the whole window.
+-    Valid range: 0-3600. (Default: 0)
++    timer aligned to bucket boundaries, so the weights and ranking are updated
++    at this granularity even while the client is idle. Bytes counted between two
++    refreshes are spread evenly over the buckets they belong to, so a long gap
++    does not get credited to a single bucket. A smaller value reacts faster but
++    is noisier. 0 disables the split and uses a single bucket covering the whole
++    window, so nothing changes until the window turns over. A value larger than
++    ConfluxProbeInterval is treated as the whole window. If the interval is not
++    a multiple of the bucket length, the effective window is rounded down to
++    whole buckets. Valid range: 0-3600. (Default: 0)
+ 
+ [[ConfluxProbeMinBytes]] **ConfluxProbeMinBytes** __NUM__::
+-    DeltaTor extension: minimum delivered bytes a conflux set must move inside
+-    the measurement window before its throughput estimate is used. A set below it
+-    is treated as 0 B/s (in mode 4 its 10% floor still gets it sampled again).
+-    0 uses the internal default of 32768. Must be >= 0. (Default: 0)
++    DeltaTor extension: minimum payload bytes (sent plus received) a conflux set
++    must move inside the measurement window before its throughput estimate is
++    used. A set below it is treated as 0 B/s (mode 4 still explores it so it
++    gets another chance). 0 uses the internal default of 32768. Must be >= 0.
++    (Default: 0)
+ 
+ [[ConfluxProbeLog]] **ConfluxProbeLog** __NUM__::
+     DeltaTor extension: diagnostics for the measured-throughput set selection
+@@ -463,9 +472,10 @@ forward slash (/) in the configuration file and on the command line.
+     picks) alongside tor's own log lines, 2 = log the same mechanism lines but
+     suppress all other tor log lines (errors are still shown), so the mechanism
+     can be verified in isolation, 3 = quiet mode: all other tor log lines are
+-    suppressed as in level 2 and the per-event mechanism lines are replaced by a
+-    single summary line per minute (window and roll counters, the fastest
+-    candidate, the floor, the total weight and the last set chosen).
++    suppressed as in level 2, a line is still emitted when a set's window opens,
++    and the per-event mechanism lines are replaced by a single summary line per
++    minute (window and roll counters, the fastest candidate, the exploration
++    share, the total measured throughput and the last set chosen).
+     In levels 2 and 3 the lines that tor buffers during startup are filtered
+     too, so the log file starts directly with the mechanism output. Window lines
+     report the bytes in the current sliding window, its length and the derived
+@@ -504,7 +514,7 @@ forward slash (/) in the configuration file and on the command line.
+ [[ConfluxMaxLegsSet]] **ConfluxMaxLegsSet** __NUM__::
+     DeltaTor extension: override the consensus cfx_max_legs_set, the maximum
+     number of legs a set may link with. ConfluxNumLegs is clamped to this. 0
+-    uses the consensus default. Valid range: 0-255. (Default: 0)
++    uses the consensus default. Valid values are 0 or 3-255. (Default: 0)
+ 
+ [[CircuitCellQueueHigh]] **CircuitCellQueueHigh** __NUM__::
+     DeltaTor extension: override the consensus cellq_high, the circuit cell
+@@ -513,8 +523,9 @@ forward slash (/) in the configuration file and on the command line.
+ 
+ [[CircuitCellQueueLow]] **CircuitCellQueueLow** __NUM__::
+     DeltaTor extension: override the consensus cellq_low, the circuit cell
+-    queue low watermark in cells. 0 uses the consensus default. Valid range:
+-    0-1000. (Default: 0)
++    queue low watermark in cells. When both are set, it must be less than
++    CircuitCellQueueHigh. 0 uses the consensus default. Valid range: 0-1000.
++    (Default: 0)
+ 
+ [[OrConnHighWater]] **OrConnHighWater** __NUM__::
+     DeltaTor extension: override the consensus orconn_high, the OR-connection
+@@ -523,8 +534,8 @@ forward slash (/) in the configuration file and on the command line.
+ 
+ [[OrConnLowWater]] **OrConnLowWater** __NUM__::
+     DeltaTor extension: override the consensus orconn_low, the OR-connection
+-    outbuf low watermark in bytes. 0 uses the consensus default. Must be
+-    >= 0. (Default: 0)
++    outbuf low watermark in bytes. When both are set, it must be less than
++    OrConnHighWater. 0 uses the consensus default. Must be >= 0. (Default: 0)
+ 
+ [[CongestionControlCwndInit]] **CongestionControlCwndInit** __NUM__::
+     DeltaTor extension: override the consensus cc_cwnd_init, the initial
+@@ -563,11 +574,12 @@ forward slash (/) in the configuration file and on the command line.
+ 
+ [[CongestionControlEwmaMax]] **CongestionControlEwmaMax** __NUM__::
+     DeltaTor extension: override the consensus cc_ewma_max, the maximum N for
+-    the RTT/BDP EWMA. 0 uses the consensus default. Must be >= 0. (Default: 0)
++    the RTT/BDP EWMA. 0 uses the consensus default. Valid range: 0-255.
++    (Default: 0)
+ 
+ [[CongestionControlEwmaSs]] **CongestionControlEwmaSs** __NUM__::
+     DeltaTor extension: override the consensus cc_ewma_ss, the maximum N for
+-    the slow-start RTT EWMA. 0 uses the consensus default. Must be >= 0.
++    the slow-start RTT EWMA. 0 uses the consensus default. Valid range: 0-255.
+     (Default: 0)
+ 
+ [[CongestionControlRttResetPct]] **CongestionControlRttResetPct** __NUM__::
+diff --git a/src/app/config/config.c b/src/app/config/config.c
+index 8c78ff5..a5b8f07 100644
+--- a/src/app/config/config.c
++++ b/src/app/config/config.c
+@@ -3751,8 +3751,10 @@ options_validate_cb(const void *old_options_, void *options_, char **msg)
+            "and 255");
+   }
+ 
+-  if (options->ConfluxMaxLegsSet < 0 || options->ConfluxMaxLegsSet > 255) {
+-    REJECT("ConfluxMaxLegsSet must be between 0 (consensus default) and 255");
++  if (options->ConfluxMaxLegsSet < 0 || options->ConfluxMaxLegsSet > 255 ||
++      (options->ConfluxMaxLegsSet > 0 && options->ConfluxMaxLegsSet < 3)) {
++    REJECT("ConfluxMaxLegsSet must be 0 (consensus default) or between 3 "
++           "and 255");
+   }
+ 
+   if (options->CircuitCellQueueHigh < 0 ||
+@@ -3774,6 +3776,18 @@ options_validate_cb(const void *old_options_, void *options_, char **msg)
+     REJECT("OrConnLowWater must be >= 0 bytes (0 = consensus default)");
+   }
+ 
++  if (options->CircuitCellQueueHigh > 0 &&
++      options->CircuitCellQueueLow > 0 &&
++      options->CircuitCellQueueLow >= options->CircuitCellQueueHigh) {
++    REJECT("CircuitCellQueueLow must be less than CircuitCellQueueHigh");
++  }
++
++  if (options->OrConnHighWater > 0 &&
++      options->OrConnLowWater > 0 &&
++      options->OrConnLowWater >= options->OrConnHighWater) {
++    REJECT("OrConnLowWater must be less than OrConnHighWater");
++  }
++
+   if (options->CongestionControlCwndInit < 0 ||
+       options->CongestionControlCwndInit > 10000) {
+     REJECT("CongestionControlCwndInit must be between 0 (consensus default) "
+@@ -3816,12 +3830,16 @@ options_validate_cb(const void *old_options_, void *options_, char **msg)
+            "default) and 255 percent");
+   }
+ 
+-  if (options->CongestionControlEwmaMax < 0) {
+-    REJECT("CongestionControlEwmaMax must be >= 0 (0 = consensus default)");
++  if (options->CongestionControlEwmaMax < 0 ||
++      options->CongestionControlEwmaMax > 255) {
++    REJECT("CongestionControlEwmaMax must be between 0 (consensus default) "
++           "and 255");
+   }
+ 
+-  if (options->CongestionControlEwmaSs < 0) {
+-    REJECT("CongestionControlEwmaSs must be >= 0 (0 = consensus default)");
++  if (options->CongestionControlEwmaSs < 0 ||
++      options->CongestionControlEwmaSs > 255) {
++    REJECT("CongestionControlEwmaSs must be between 0 (consensus default) "
++           "and 255");
+   }
+ 
+   if (options->CongestionControlRttResetPct < 0 ||
+diff --git a/src/app/config/or_options_st.h b/src/app/config/or_options_st.h
+index 8592ab2..b3c25de 100644
+--- a/src/app/config/or_options_st.h
++++ b/src/app/config/or_options_st.h
+@@ -797,9 +797,10 @@ struct or_options_t {
+    * to. 0 = first acceptable (stock behavior), 1 = round-robin across the
+    * acceptable sets, 2 = the set with the fewest attached streams,
+    * 3 = the set with the lowest best-leg RTT, 4 = weighted by each set's
+-   * measured real download throughput (no set is starved; see
+-   * ConfluxProbeInterval and ConfluxProbeMinBytes), 5 = the set with the
+-   * highest measured throughput only (pure exploit; until something is
++   * measured real payload throughput (sent + received) with adaptive
++   * exploration (50% to the least-used set while any set is unmeasured, then
++   * 15%; see ConfluxProbeInterval and ConfluxProbeMinBytes), 5 = the set with
++   * the highest measured throughput only (pure exploit; until something is
+    * measured, streams are spread uniformly at random), 6 = hybrid: weighted
+    * like 4 until every candidate set has completed a measurement window, then
+    * the highest measured throughput only like 5. */
+@@ -824,10 +825,10 @@ struct or_options_t {
+    * 0 (default) uses the internal default of 30. */
+   int ConfluxProbeInterval;
+ 
+-  /** DeltaTor extension: minimum delivered bytes a set must move inside the
+-   * measurement window before its throughput estimate is used; below this the
+-   * set counts as 0 B/s (mode 4 still gives it its floor share and samples it
+-   * again). 0 (default) uses the internal default of 32768 bytes. */
++  /** DeltaTor extension: minimum payload bytes (sent + received) a set must
++   * move inside the measurement window before its throughput estimate is used;
++   * below this the set counts as 0 B/s (mode 4 still explores it and samples
++   * it again). 0 (default) uses the internal default of 32768 bytes. */
+   int ConfluxProbeMinBytes;
+ 
+   /** DeltaTor extension: refresh interval, in seconds, of the sliding
+@@ -876,8 +877,9 @@ struct or_options_t {
+ 
+   /** DeltaTor extension: override the consensus cfx_max_legs_set, the maximum
+    * number of legs a set may link with. 0 (default) keeps the consensus value
+-   * (8). This must be raised to be able to link more legs than the consensus
+-   * allows (ConfluxNumLegs is clamped to this value). */
++   * (8); otherwise valid values are 3-255. This must be raised to be able to
++   * link more legs than the consensus allows (ConfluxNumLegs is clamped to
++   * this value). */
+   int ConfluxMaxLegsSet;
+ 
+   /** DeltaTor extension: override the consensus cellq_high, the circuit cell
+diff --git a/src/core/or/conflux_pool.c b/src/core/or/conflux_pool.c
+index 9b285d0..9e6ed62 100644
+--- a/src/core/or/conflux_pool.c
++++ b/src/core/or/conflux_pool.c
+@@ -1573,6 +1573,9 @@ static struct {
+   uint64_t rolls;
+   uint64_t picks;
+   uint64_t since;
++  /** True once `since` holds a valid monotonic timestamp. Kept separately so
++   * a timestamp of 0 is not mistaken for "not initialized yet". */
++  bool since_set;
+ } conflux_mthr_stats;
+ 
+ /** DeltaTor extension: true when ConfluxProbeLog asks for the detailed
+@@ -1692,13 +1695,34 @@ conflux_mthr_window_geometry(uint64_t *tick_out, uint64_t *slots_out)
+   if (tick == 0) {
+     tick = 1;
+   }
+-  uint64_t slots = (interval + tick - 1) / tick;
++  if (tick > interval) {
++    tick = interval;
++  }
++  if (tick == 0) {
++    /* get_probe_interval() never returns 0, but keep the geometry total. */
++    tick = 1;
++  }
++  /* Use only whole buckets so the ring's actual span (slots * tick) never
++   * exceeds ConfluxProbeInterval. With ceil() here and a warm-up interval
++   * that does not divide the window, the ring used to cover up to almost one
++   * extra bucket more than configured. */
++  uint64_t slots = interval / tick;
++  if (slots == 0) {
++    slots = 1;
++  }
+   if (slots > CONFLUX_MTHR_MAX_BUCKETS) {
+-    slots = CONFLUX_MTHR_MAX_BUCKETS;
+-    tick = (interval + slots - 1) / slots;
++    tick = (interval + CONFLUX_MTHR_MAX_BUCKETS - 1) /
++      CONFLUX_MTHR_MAX_BUCKETS;
+     if (tick == 0) {
+       tick = 1;
+     }
++    slots = interval / tick;
++    if (slots == 0) {
++      slots = 1;
++    }
++    if (slots > CONFLUX_MTHR_MAX_BUCKETS) {
++      slots = CONFLUX_MTHR_MAX_BUCKETS;
++    }
+   }
+   tor_assert(slots > 0);
+ 
+@@ -1818,7 +1842,11 @@ conflux_mthr_timer_cb(tor_timer_t *timer, void *arg,
+   if (client_unlinked_pool) {
+     DIGEST256MAP_FOREACH(client_unlinked_pool, key, unlinked_circuits_t *,
+                          unlinked) {
+-      if (unlinked->cfx) {
++      /* A recovery unlinked set shares its conflux object with the linked set
++       * (is_for_linked_set), which the loop above already updated. Updating
++       * it again in the same tick would emit a duplicate window line and
++       * needlessly touch the ring. */
++      if (unlinked->cfx && !unlinked->is_for_linked_set) {
+         conflux_mthr_update_window(unlinked->cfx, now);
+       }
+     } DIGEST256MAP_FOREACH_END;
+@@ -1833,6 +1861,9 @@ conflux_mthr_timer_cb(tor_timer_t *timer, void *arg,
+ static void
+ conflux_mthr_timer_start(void)
+ {
++  if (shutting_down) {
++    return;
++  }
+   if (!conflux_mthr_timer) {
+     conflux_mthr_timer = timer_new(conflux_mthr_timer_cb, NULL);
+     if (!conflux_mthr_timer)
+@@ -2020,8 +2051,9 @@ conflux_mthr_maybe_log_summary(const smartlist_t *cands, int n, bool weighted,
+                                uint64_t explore_pct, uint64_t total_bps,
+                                uint64_t chosen_id, uint64_t now)
+ {
+-  if (conflux_mthr_stats.since == 0) {
++  if (!conflux_mthr_stats.since_set) {
+     conflux_mthr_stats.since = now;
++    conflux_mthr_stats.since_set = true;
+     return;
+   }
+   if (now < conflux_mthr_stats.since ||
+@@ -2066,6 +2098,7 @@ conflux_mthr_maybe_log_summary(const smartlist_t *cands, int n, bool weighted,
+ 
+   memset(&conflux_mthr_stats, 0, sizeof(conflux_mthr_stats));
+   conflux_mthr_stats.since = now;
++  conflux_mthr_stats.since_set = true;
+ }
+ 
+ /** DeltaTor extension: advance every candidate's sliding measurement window.
+@@ -2413,12 +2446,24 @@ conflux_get_circ_for_conn(const entry_connection_t *conn, time_t now,
+   if (!keepalive && !conflux_policy_is_measured(policy) &&
+       rtt_max_ms > 0 && smartlist_len(cands) > 1) {
+     const uint64_t rtt_max_usec = (uint64_t)rtt_max_ms * 1000;
++    bool any_fast = false;
+     SMARTLIST_FOREACH_BEGIN(cands, conflux_set_candidate_t *, c) {
+-      if (c->best_rtt_usec >= rtt_max_usec) {
+-        SMARTLIST_DEL_CURRENT(cands, c);
+-        tor_free(c);
++      if (c->best_rtt_usec < rtt_max_usec) {
++        any_fast = true;
++        break;
+       }
+     } SMARTLIST_FOREACH_END(c);
++    /* Only prune when at least one candidate survives. Previously the loop
++     * removed every set at/above the threshold, leaving the list empty when
++     * all sets were slow, even though the comment promised it never would. */
++    if (any_fast) {
++      SMARTLIST_FOREACH_BEGIN(cands, conflux_set_candidate_t *, c) {
++        if (c->best_rtt_usec >= rtt_max_usec) {
++          SMARTLIST_DEL_CURRENT(cands, c);
++          tor_free(c);
++        }
++      } SMARTLIST_FOREACH_END(c);
++    }
+   }
+ 
+   /* DeltaTor: optionally prune the candidate list down to the best RTT_PCT% of
+@@ -2679,8 +2724,15 @@ linked_circuit_closed(circuit_t *circ)
+         conflux_free(new_unlinked->cfx);
+         new_unlinked->cfx = circ->conflux;
+         new_unlinked->is_for_linked_set = false;
++      } else if (new_unlinked && new_unlinked->cfx != circ->conflux) {
++        /* An unlinked set for this nonce already has legs and owns its own
++         * conflux object. Release the now-empty linked object instead of
++         * leaking it when the dying circuit is detached below. */
++        conflux_free(circ->conflux);
++      }
++      if (new_unlinked) {
++        circ->conflux = NULL;
+       }
+-      circ->conflux = NULL;
+       conflux_launch_leg(nonce);
+     }
+   }
+@@ -3311,6 +3363,10 @@ conflux_pool_free_all(void)
+    * first. (It is already stopped by conflux_notify_shutdown(); this is the
+    * belt-and-braces path for callers that skip that step, e.g. unit tests.) */
+   conflux_mthr_timer_stop();
++  /* Clear diagnostics state tied to the pools we are about to free so a later
++   * re-initialization (or a unit test) starts from a clean slate. */
++  memset(&conflux_mthr_stats, 0, sizeof(conflux_mthr_stats));
++  memset(&conflux_mthr_table, 0, sizeof(conflux_mthr_table));
+ 
+   digest256map_free(client_linked_pool, free_conflux_void_);
+   digest256map_free(server_linked_pool, free_conflux_void_);
+diff --git a/src/core/or/congestion_control_common.c b/src/core/or/congestion_control_common.c
+index f1dadfe..af95fdf 100644
+--- a/src/core/or/congestion_control_common.c
++++ b/src/core/or/congestion_control_common.c
+@@ -198,6 +198,22 @@ congestion_control_new_consensus_params(const networkstatus_t *ns)
+       if (opts->OrConnLowWater > 0)
+         or_conn_lowwater = (uint32_t) opts->OrConnLowWater;
+     }
++    /* A torrc option can interact with a consensus watermark it does not
++     * override (for example only High set below the consensus Low), which
++     * would invert the hysteresis. Keep the low watermark strictly below the
++     * high one so the queue can always drain and unblock. */
++    if (cell_queue_low >= cell_queue_high) {
++      cell_queue_low = MAX(1, cell_queue_high / 2);
++      log_warn(LD_CONFIG, "Circuit cell queue low watermark must be below "
++               "the high watermark; clamping low watermark to %d",
++               cell_queue_low);
++    }
++    if (or_conn_lowwater >= or_conn_highwater) {
++      or_conn_lowwater = or_conn_highwater / 2;
++      log_warn(LD_CONFIG, "OR connection low watermark must be below the "
++               "high watermark; clamping low watermark to %"PRIu32,
++               or_conn_lowwater);
++    }
+   }
+ 
+ #define CWND_MAX_MIN 500
+@@ -283,9 +299,11 @@ congestion_control_new_consensus_params(const networkstatus_t *ns)
+       if (opts->CongestionControlEwmaCwndPct > 0)
+         n_ewma_cwnd_pct = (uint8_t) opts->CongestionControlEwmaCwndPct;
+       if (opts->CongestionControlEwmaMax > 0)
+-        n_ewma_max = (uint8_t) opts->CongestionControlEwmaMax;
++        n_ewma_max = (uint8_t) MIN(opts->CongestionControlEwmaMax,
++                                   UINT8_MAX);
+       if (opts->CongestionControlEwmaSs > 0)
+-        n_ewma_ss = (uint8_t) opts->CongestionControlEwmaSs;
++        n_ewma_ss = (uint8_t) MIN(opts->CongestionControlEwmaSs,
++                                  UINT8_MAX);
+       if (opts->CongestionControlRttResetPct > 0)
+         rtt_reset_pct = (uint8_t) opts->CongestionControlRttResetPct;
+     }
+diff --git a/src/core/or/relay.c b/src/core/or/relay.c
+index f69e323..f6a1da2 100644
+--- a/src/core/or/relay.c
++++ b/src/core/or/relay.c
+@@ -711,9 +711,6 @@ relay_send_command_from_edge_,(streamid_t stream_id, circuit_t *orig_circ,
+     /* Let's assume we're well-behaved: Anything that we decide to send is
+      * valid, delivered data. */
+     circuit_sent_valid_data(origin_circ, msg_body_len);
+-    if (relay_command == RELAY_COMMAND_DATA) {
+-      conflux_note_sent_data(circ, msg_body_len);
+-    }
+   }
+ 
+   int ret = circuit_package_relay_cell(&cell, circ, cell_direction,
+@@ -732,6 +729,12 @@ relay_send_command_from_edge_,(streamid_t stream_id, circuit_t *orig_circ,
+ 
+   /* At this point, we are certain that the cell was queued on the circuit and
+    * thus will be sent on the wire. */
++  if (relay_command == RELAY_COMMAND_DATA &&
++      cell_direction == CELL_DIRECTION_OUT) {
++    /* DeltaTor: count only payload DATA cells that were actually queued from
++     * the client (origin) side, not dropped cells or control cells. */
++    conflux_note_sent_data(circ, msg_body_len);
++  }
+ 
+   if (circ->conflux) {
+     conflux_note_cell_sent(circ->conflux, circ, relay_command);
