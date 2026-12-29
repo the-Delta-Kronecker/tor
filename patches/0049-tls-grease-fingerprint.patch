@@ -1,0 +1,161 @@
+diff --git a/src/lib/tls/tortls_internal.h b/src/lib/tls/tortls_internal.h
+index 379b083..b19e0cb 100644
+--- a/src/lib/tls/tortls_internal.h
++++ b/src/lib/tls/tortls_internal.h
+@@ -21,6 +21,7 @@ int tor_tls_get_error(tor_tls_t *tls, int r, int extra,
+ int tor_tls_fragment_client_hello(const uint8_t *in, size_t len,
+                                   uint8_t **out, size_t *out_len);
+ size_t tor_tls_hello_padding_len(void);
++size_t tor_tls_hello_grease_len(void);
+ const char *tor_tls_choose_client_hello_sni(void);
+ #endif
+ #endif
+diff --git a/src/lib/tls/tortls_openssl.c b/src/lib/tls/tortls_openssl.c
+index c57c6b7..625a22f 100644
+--- a/src/lib/tls/tortls_openssl.c
++++ b/src/lib/tls/tortls_openssl.c
+@@ -418,6 +418,19 @@ static const char CHROME_CLIENT_CIPHER_LIST_TLS13[] =
+ 
+ static const char CHROME_CLIENT_GROUPS[] = "P-256:X25519:P-384";
+ 
++/* Chrome-like signature algorithm order.  OpenSSL accepts fallback if a
++ * particular version does not understand one of the names. */
++static const char CHROME_CLIENT_SIGALGS[] =
++  "ECDSA+SHA256:"
++  "RSA-PSS+SHA256:"
++  "RSA+SHA256:"
++  "ECDSA+SHA384:"
++  "RSA-PSS+SHA384:"
++  "RSA+SHA384:"
++  "ECDSA+SHA512:"
++  "RSA-PSS+SHA512:"
++  "RSA+SHA512";
++
+ /* ALPN wire format: length-prefixed "h2", "http/1.1". */
+ static const unsigned char CHROME_ALPN_PROTOS[] = {
+   2, 'h', '2',
+@@ -479,6 +492,56 @@ client_hello_padding_free_cb(SSL *s, unsigned int ext_type,
+   OPENSSL_free((void *)out);
+ }
+ 
++/* DeltaTor extension: a second, small GREASE extension with a random size
++ * (1..32 bytes) so the ClientHello carries more than one GREASE value with
++ * varying lengths, closer to Chrome's handshake shape.  Like the padding
++ * extension above this is a custom OpenSSL extension so transcript hashing
++ * remains correct. */
++#define TOR_TLS_GREASE_EXT_TYPE_2 0x4a4a
++
++/** Return a random length in 1..32 for the second GREASE extension. */
++STATIC size_t
++tor_tls_hello_grease_len(void)
++{
++  return 1 + (size_t)crypto_rand_uint64(32);
++}
++
++static int
++client_hello_grease_add_cb(SSL *s, unsigned int ext_type,
++                           const unsigned char **out, size_t *outlen,
++                           int *al, void *add_arg)
++{
++  size_t len;
++  unsigned char *buf;
++  (void)s;
++  (void)add_arg;
++
++  if (ext_type != TOR_TLS_GREASE_EXT_TYPE_2)
++    return 0;
++
++  len = tor_tls_hello_grease_len();
++  buf = OPENSSL_malloc(len);
++  if (!buf) {
++    if (al)
++      *al = SSL_AD_INTERNAL_ERROR;
++    return 0;
++  }
++  crypto_rand((char *)buf, len);
++  *out = buf;
++  *outlen = len;
++  return 1;
++}
++
++static void
++client_hello_grease_free_cb(SSL *s, unsigned int ext_type,
++                            const unsigned char *out, void *add_arg)
++{
++  (void)s;
++  (void)ext_type;
++  (void)add_arg;
++  OPENSSL_free((void *)out);
++}
++
+ /** Return true iff the other side of <b>tls</b> has authenticated to us, and
+  * the key certified in <b>cert</b> is the same as the key they used to do it.
+  */
+@@ -701,6 +764,12 @@ tor_tls_context_new(crypto_pk_t *identity, unsigned int key_lifetime,
+                                 (unsigned int)sizeof(CHROME_ALPN_PROTOS)) != 0) {
+       log_info(LD_NET, "Could not set client ALPN protocols");
+     }
++    if (SSL_CTX_set1_sigalgs_list(result->ctx,
++                                  CHROME_CLIENT_SIGALGS) != 1) {
++      log_info(LD_NET, "Chrome signature algorithm list wasn't accepted; "
++               "keeping the default signature algorithms");
++      ERR_clear_error();
++    }
+     (void) SSL_CTX_set_tlsext_status_type(result->ctx,
+                                           TLSEXT_STATUSTYPE_ocsp);
+     if (SSL_CTX_add_client_custom_ext(result->ctx,
+@@ -710,6 +779,13 @@ tor_tls_context_new(crypto_pk_t *identity, unsigned int key_lifetime,
+                                       NULL, NULL, NULL) != 1) {
+       log_info(LD_NET, "Could not register ClientHello padding extension");
+     }
++    if (SSL_CTX_add_client_custom_ext(result->ctx,
++                                      TOR_TLS_GREASE_EXT_TYPE_2,
++                                      client_hello_grease_add_cb,
++                                      client_hello_grease_free_cb,
++                                      NULL, NULL, NULL) != 1) {
++      log_info(LD_NET, "Could not register GREASE ClientHello extension");
++    }
+     SSL_CTX_set_verify(result->ctx, SSL_VERIFY_PEER,
+                        always_accept_verify_cb);
+   } else {
+diff --git a/src/test/test_tortls_openssl.c b/src/test/test_tortls_openssl.c
+index 6788853..befd9d6 100644
+--- a/src/test/test_tortls_openssl.c
++++ b/src/test/test_tortls_openssl.c
+@@ -1865,6 +1865,28 @@ test_tortls_hello_padding_len(void *data)
+   ;
+ }
+ 
++static void
++test_tortls_hello_grease_len(void *data)
++{
++  size_t first = 0;
++  int saw_diff = 0;
++  size_t i;
++  (void)data;
++
++  for (i = 0; i < 500; ++i) {
++    size_t n = tor_tls_hello_grease_len();
++    tt_assert(n >= 1 && n <= 32);
++    if (i == 0)
++      first = n;
++    else if (n != first)
++      saw_diff = 1;
++  }
++  tt_assert(saw_diff);
++
++ done:
++  ;
++}
++
+ static void
+ test_tortls_choose_client_hello_sni(void *data)
+ {
+@@ -1971,6 +1993,7 @@ struct testcase_t tortls_openssl_tests[] = {
+   LOCAL_TEST_CASE(get_write_overhead_ratio, TT_FORK),
+   LOCAL_TEST_CASE(fragment_client_hello, TT_FORK),
+   LOCAL_TEST_CASE(hello_padding_len, TT_FORK),
++  LOCAL_TEST_CASE(hello_grease_len, TT_FORK),
+   LOCAL_TEST_CASE(choose_client_hello_sni, TT_FORK),
+   LOCAL_TEST_CASE(is_server, 0),
+   INTRUSIVE_TEST_CASE(block_renegotiation, 0),
