@@ -1,0 +1,213 @@
+diff --git a/src/lib/tls/tortls_internal.h b/src/lib/tls/tortls_internal.h
+index a138c1d..379b083 100644
+--- a/src/lib/tls/tortls_internal.h
++++ b/src/lib/tls/tortls_internal.h
+@@ -20,6 +20,7 @@ int tor_tls_get_error(tor_tls_t *tls, int r, int extra,
+ #ifdef TOR_UNIT_TESTS
+ int tor_tls_fragment_client_hello(const uint8_t *in, size_t len,
+                                   uint8_t **out, size_t *out_len);
++size_t tor_tls_hello_padding_len(void);
+ const char *tor_tls_choose_client_hello_sni(void);
+ #endif
+ #endif
+diff --git a/src/lib/tls/tortls_openssl.c b/src/lib/tls/tortls_openssl.c
+index d170350..c57c6b7 100644
+--- a/src/lib/tls/tortls_openssl.c
++++ b/src/lib/tls/tortls_openssl.c
+@@ -424,6 +424,61 @@ static const unsigned char CHROME_ALPN_PROTOS[] = {
+   8, 'h', 't', 't', 'p', '/', '1', '.', '1'
+ };
+ 
++/* DeltaTor extension: pad the client ClientHello with a random-sized GREASE
++ * extension so its total size is well above the 256-511 byte range OpenSSL's
++ * SSL_OP_TLSEXT_PADDING works around, and so the length differs between
++ * connections.  This uses OpenSSL's custom extension API so OpenSSL itself
++ * includes the extension in the handshake transcript hash; mutating the
++ * ClientHello after it is built would break the Finished check. */
++#define TOR_TLS_HELLO_PAD_EXT_TYPE 0x2a2a
++#define TOR_TLS_HELLO_PAD_MIN 256
++#define TOR_TLS_HELLO_PAD_MAX 512
++
++/** Return a random padding length for the ClientHello GREASE extension. */
++STATIC size_t
++tor_tls_hello_padding_len(void)
++{
++  return TOR_TLS_HELLO_PAD_MIN +
++    (size_t)crypto_rand_uint64(
++        TOR_TLS_HELLO_PAD_MAX - TOR_TLS_HELLO_PAD_MIN + 1);
++}
++
++static int
++client_hello_padding_add_cb(SSL *s, unsigned int ext_type,
++                            const unsigned char **out, size_t *outlen,
++                            int *al, void *add_arg)
++{
++  size_t len;
++  unsigned char *buf;
++  (void)s;
++  (void)add_arg;
++
++  if (ext_type != TOR_TLS_HELLO_PAD_EXT_TYPE)
++    return 0;
++
++  len = tor_tls_hello_padding_len();
++  buf = OPENSSL_malloc(len);
++  if (!buf) {
++    if (al)
++      *al = SSL_AD_INTERNAL_ERROR;
++    return 0;
++  }
++  crypto_rand((char *)buf, len);
++  *out = buf;
++  *outlen = len;
++  return 1;
++}
++
++static void
++client_hello_padding_free_cb(SSL *s, unsigned int ext_type,
++                             const unsigned char *out, void *add_arg)
++{
++  (void)s;
++  (void)ext_type;
++  (void)add_arg;
++  OPENSSL_free((void *)out);
++}
++
+ /** Return true iff the other side of <b>tls</b> has authenticated to us, and
+  * the key certified in <b>cert</b> is the same as the key they used to do it.
+  */
+@@ -648,6 +703,13 @@ tor_tls_context_new(crypto_pk_t *identity, unsigned int key_lifetime,
+     }
+     (void) SSL_CTX_set_tlsext_status_type(result->ctx,
+                                           TLSEXT_STATUSTYPE_ocsp);
++    if (SSL_CTX_add_client_custom_ext(result->ctx,
++                                      TOR_TLS_HELLO_PAD_EXT_TYPE,
++                                      client_hello_padding_add_cb,
++                                      client_hello_padding_free_cb,
++                                      NULL, NULL, NULL) != 1) {
++      log_info(LD_NET, "Could not register ClientHello padding extension");
++    }
+     SSL_CTX_set_verify(result->ctx, SSL_VERIFY_PEER,
+                        always_accept_verify_cb);
+   } else {
+@@ -695,21 +757,21 @@ tor_tls_context_new(crypto_pk_t *identity, unsigned int key_lifetime,
+  * The change is always on for client connections; no torrc option is added.
+  */
+ 
+-/** Chunk lengths used to fragment the ClientHello handshake message, in
+- * order.  The last value is repeated until the message is fully split.  The
+- * 6/32 prefix is taken from patterniha's tlshello fragment profile; the
+- * 16-byte tail keeps the number of records (and write calls) modest while
+- * still cutting across the SNI. */
+-static const size_t client_hello_frag_sizes[] = { 6, 32, 16 };
+-
+-/** Return the chunk length for the chunk at index <b>idx</b>. */
++/** Return the chunk length for the chunk at index <b>idx</b>.
++ *
++ * The 6/32 prefix is taken from patterniha's tlshello fragment profile.
++ * Later chunks use a random length in 16..32 bytes (inspired by Aether's
++ * random ClientHello chunking) so the TLS record sizes are not a fixed
++ * fingerprint, while keeping the number of write calls modest now that the
++ * ClientHello carries random padding. */
+ static size_t
+ client_hello_frag_chunk_size(size_t idx)
+ {
+-  const size_t n = ARRAY_LENGTH(client_hello_frag_sizes);
+-  if (idx < n)
+-    return client_hello_frag_sizes[idx];
+-  return client_hello_frag_sizes[n - 1];
++  if (idx == 0)
++    return 6;
++  if (idx == 1)
++    return 32;
++  return 16 + (size_t)crypto_rand_uint64(17); /* 16..32 inclusive */
+ }
+ 
+ /** Read a big-endian 16-bit value from <b>p</b>. */
+diff --git a/src/test/test_tortls_openssl.c b/src/test/test_tortls_openssl.c
+index e240b5f..6788853 100644
+--- a/src/test/test_tortls_openssl.c
++++ b/src/test/test_tortls_openssl.c
+@@ -1765,7 +1765,7 @@ test_tortls_fragment_client_hello(void *data)
+     tt_int_op(frag[pos + 1], OP_EQ, hello[1]);
+     tt_int_op(frag[pos + 2], OP_EQ, hello[2]);
+     rec_len = ((size_t)frag[pos + 3] << 8) | frag[pos + 4];
+-    tt_assert(rec_len > 0);
++    tt_assert(rec_len > 0 && rec_len <= 32);
+     tt_assert(pos + 5 + rec_len <= frag_len);
+     /* No single record may contain the whole SNI host. */
+     {
+@@ -1792,9 +1792,35 @@ test_tortls_fragment_client_hello(void *data)
+   memset(trailing + hello_len, 0xaa, 8);
+   tt_int_op(tor_tls_fragment_client_hello(trailing, hello_len + 8,
+                                           &frag2, &frag2_len), OP_EQ, 1);
+-  tt_int_op(frag2_len, OP_EQ, frag_len + 8);
++  tt_assert(frag2_len > 8);
+   tt_mem_op(frag2 + frag2_len - 8, OP_EQ, trailing + hello_len, 8);
+ 
++  /* The random tail produces varying record sizes between calls. */
++  {
++    size_t first_rec3 = 0;
++    int saw_diff = 0;
++    for (i = 0; i < 32; ++i) {
++      uint8_t *f = NULL;
++      size_t fl = 0, p = 0, r = 0, rec3 = 0;
++      tt_int_op(tor_tls_fragment_client_hello(hello, hello_len, &f, &fl),
++                OP_EQ, 1);
++      while (p + 5 <= fl && r < 3) {
++        size_t rl = ((size_t)f[p + 3] << 8) | f[p + 4];
++        if (r == 2)
++          rec3 = rl;
++        p += 5 + rl;
++        r++;
++      }
++      tt_assert(r >= 3);
++      if (i == 0)
++        first_rec3 = rec3;
++      else if (rec3 != first_rec3)
++        saw_diff = 1;
++      tor_free(f);
++    }
++    tt_assert(saw_diff);
++  }
++
+   /* Non-ClientHello and truncated records must not be modified. */
+   {
+     const uint8_t appdata[] = { 0x17, 0x03, 0x03, 0x00, 0x01, 0x42 };
+@@ -1817,6 +1843,28 @@ test_tortls_fragment_client_hello(void *data)
+   tor_free(reassembled);
+ }
+ 
++static void
++test_tortls_hello_padding_len(void *data)
++{
++  size_t first = 0;
++  int saw_diff = 0;
++  size_t i;
++  (void)data;
++
++  for (i = 0; i < 500; ++i) {
++    size_t n = tor_tls_hello_padding_len();
++    tt_assert(n >= 256 && n <= 512);
++    if (i == 0)
++      first = n;
++    else if (n != first)
++      saw_diff = 1;
++  }
++  tt_assert(saw_diff);
++
++ done:
++  ;
++}
++
+ static void
+ test_tortls_choose_client_hello_sni(void *data)
+ {
+@@ -1922,6 +1970,7 @@ struct testcase_t tortls_openssl_tests[] = {
+   INTRUSIVE_TEST_CASE(server_info_callback, 0),
+   LOCAL_TEST_CASE(get_write_overhead_ratio, TT_FORK),
+   LOCAL_TEST_CASE(fragment_client_hello, TT_FORK),
++  LOCAL_TEST_CASE(hello_padding_len, TT_FORK),
+   LOCAL_TEST_CASE(choose_client_hello_sni, TT_FORK),
+   LOCAL_TEST_CASE(is_server, 0),
+   INTRUSIVE_TEST_CASE(block_renegotiation, 0),
