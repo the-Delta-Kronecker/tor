@@ -29,7 +29,7 @@ index c6d1f5b..9a2b978 100644
 +   * relay.c via conflux_note_recv_data(), not for every valid cell.) */
  }
 diff --git a/src/core/or/conflux_pool.c b/src/core/or/conflux_pool.c
-index 300eba7..b290363 100644
+index 300eba7..9b285d0 100644
 --- a/src/core/or/conflux_pool.c
 +++ b/src/core/or/conflux_pool.c
 @@ -43,11 +43,33 @@
@@ -198,9 +198,10 @@ index 300eba7..b290363 100644
        timer_disable(conflux_mthr_timer);
      }
 +    conflux_mthr_timer_armed = false;
-+    return;
-+  }
-+
+     return;
+   }
+ 
+-  const time_t now = time(NULL);
 +  have_sets =
 +    (client_linked_pool && digest256map_size(client_linked_pool) > 0) ||
 +    (client_unlinked_pool && digest256map_size(client_unlinked_pool) > 0);
@@ -210,10 +211,9 @@ index 300eba7..b290363 100644
 +      timer_disable(conflux_mthr_timer);
 +    }
 +    conflux_mthr_timer_armed = false;
-     return;
-   }
- 
--  const time_t now = time(NULL);
++    return;
++  }
++
 +  now = conflux_mthr_now_seconds();
  
    if (client_linked_pool) {
@@ -471,7 +471,7 @@ index 300eba7..b290363 100644
  {
    SMARTLIST_FOREACH_BEGIN(cands, conflux_set_candidate_t *, c) {
      conflux_mthr_update_window(c->cfx, now);
-@@ -1993,57 +2095,67 @@ conflux_mthr_any_not_full(const smartlist_t *cands)
+@@ -1993,66 +2095,77 @@ conflux_mthr_any_not_full(const smartlist_t *cands)
    return false;
  }
  
@@ -523,16 +523,14 @@ index 300eba7..b290363 100644
 -      floor = 1;
 -    }
 -  }
--
--  uint64_t total = 0;
--  SMARTLIST_FOREACH_BEGIN(cands, conflux_set_candidate_t *, c) {
--    total += c->cfx->mthr_bps + floor;
--  } SMARTLIST_FOREACH_END(c);
 +  explore_pct = any_unmeasured ? CONFLUX_MTHR_EXPLORE_UNMEASURED_PCT :
 +                                 CONFLUX_MTHR_EXPLORE_MEASURED_PCT;
 +  roll = crypto_rand_uint64(100);
  
--  const uint64_t r = crypto_rand_uint64(total);
+-  uint64_t total = 0;
+-  SMARTLIST_FOREACH_BEGIN(cands, conflux_set_candidate_t *, c) {
+-    total += c->cfx->mthr_bps + floor;
+-  } SMARTLIST_FOREACH_END(c);
 +  if (roll < explore_pct) {
 +    *picked = least_idx;
 +  } else if (total_bps == 0) {
@@ -551,6 +549,9 @@ index 300eba7..b290363 100644
 +    } SMARTLIST_FOREACH_END(c);
 +  }
  
+-  const uint64_t r = crypto_rand_uint64(total);
++  const conflux_set_candidate_t *chosen = smartlist_get(cands, *picked);
+ 
    if (conflux_mthr_detailed_logs(probe_log)) {
 -    conflux_mthr_log_candidates(cands, n, true, floor);
 +    conflux_mthr_log_candidates(cands, n, true, 0);
@@ -562,7 +563,7 @@ index 300eba7..b290363 100644
 +               "explore_pct=%"PRIu64"%% roll=%"PRIu64" explore=%d "
 +               "chosen=set#%"PRIu64,
 +               n, total_bps, explore_pct, roll, roll < explore_pct,
-+               smartlist_get(cands, *picked)->cfx->mthr_id);
++               chosen->cfx->mthr_id);
    }
  
 -  uint64_t acc = 0;
@@ -576,9 +577,10 @@ index 300eba7..b290363 100644
 -  } SMARTLIST_FOREACH_END(c);
 -
    if (probe_log) {
-     const conflux_set_candidate_t *chosen = smartlist_get(cands, *picked);
+-    const conflux_set_candidate_t *chosen = smartlist_get(cands, *picked);
      conflux_mthr_stats.picks++;
-@@ -2052,7 +2164,7 @@ conflux_mthr_pick_weighted(smartlist_t *cands, int n, int probe_log, time_t now,
+     if (conflux_mthr_detailed_logs(probe_log)) {
+       log_notice(LD_CONFLUXMTHR,
                   "ConfluxProbe chose set#%"PRIu64" bps=%"PRIu64"B/s",
                   chosen->cfx->mthr_id, chosen->cfx->mthr_bps);
      } else {
@@ -587,7 +589,7 @@ index 300eba7..b290363 100644
                                       chosen->cfx->mthr_id, now);
      }
    }
-@@ -2063,8 +2175,8 @@ conflux_mthr_pick_weighted(smartlist_t *cands, int n, int probe_log, time_t now,
+@@ -2063,8 +2176,8 @@ conflux_mthr_pick_weighted(smartlist_t *cands, int n, int probe_log, time_t now,
   * throughput; while nothing has been measured yet, spread uniformly at random
   * so every set is sampled and a fastest one can be found. */
  static void
@@ -598,7 +600,15 @@ index 300eba7..b290363 100644
  {
    uint64_t max_bps = 0;
    int fastest = 0;
-@@ -2178,7 +2290,8 @@ conflux_pick_set_from_candidates(smartlist_t *cands, bool keepalive_balance,
+@@ -2124,6 +2237,7 @@ conflux_pick_set_from_candidates(smartlist_t *cands, bool keepalive_balance,
+   const int policy = conflux_params_get_set_selection();
+   const int probe_log = conflux_params_get_probe_log();
+   int picked = 0;
++  (void) now;
+ 
+   /* DeltaTor: emit one startup line the first time a stream is placed while
+    * ConfluxProbeLog is on, so it is obvious whether the measured-throughput
+@@ -2178,7 +2292,8 @@ conflux_pick_set_from_candidates(smartlist_t *cands, bool keepalive_balance,
        /* DeltaTor: measured-throughput selection (4, 5 and 6). All three share
         * the same per-set measurement, so roll every candidate's window first
         * and only then decide how to turn the estimates into a choice. */
@@ -608,7 +618,7 @@ index 300eba7..b290363 100644
  
        bool exploit;
        if (policy == CONFLUX_SET_SELECT_MEASURED_FASTEST) {
-@@ -2205,9 +2318,9 @@ conflux_pick_set_from_candidates(smartlist_t *cands, bool keepalive_balance,
+@@ -2205,9 +2320,9 @@ conflux_pick_set_from_candidates(smartlist_t *cands, bool keepalive_balance,
        }
  
        if (exploit) {
