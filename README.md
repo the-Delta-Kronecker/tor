@@ -168,7 +168,7 @@ In short: 32 sets × 4 legs, mode **4** (measured throughput, proportional sprea
 - **Launch-budget refund** and **set rebuild after sole-leg close** — deliberate leg closes refund their launch slot and surviving sets relaunch/rebuild, so a long-lived client never exhausts its leg budget.
 - **TLS ClientHello fragmentation** — client TLS handshakes split the ClientHello into several small TLS records (with TCP_NODELAY) so DPI cannot parse the whole handshake/SNI in one record; always on, no torrc option.
 - **ClientHello SNI pool** — client TLS handshakes use a random SNI from a built-in pool of common whitelisted domains instead of a random `www.<random>.com` host; always on, no torrc option.
-- **Chrome-like TLS fingerprint** — client TLS handshakes use Chrome-like cipher suites, groups, ALPN (`h2,http/1.1`), OCSP request, and per-connection shuffled TLS extensions; always on, no torrc option.
+- **Chrome-like TLS fingerprint** — client TLS handshakes use Chrome-like cipher suites, groups, ALPN (`h2,http/1.1`) and OCSP request; always on, no torrc option.
 - **Plumbing next to `tor.exe`** — paths (DataDirectory, transports, GeoIP) resolve relative to the executable.
 
 ## Building
