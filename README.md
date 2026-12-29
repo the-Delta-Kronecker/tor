@@ -2,7 +2,7 @@
 
 A patched build of **tor 0.4.9.16** with the DeltaTor conflux extensions: measured-throughput set selection, sliding-window probing, and speed tuning options that are all settable from `torrc`.
 
-This repository is **patches-only**. The pristine tor source lives in `tor-src/`, and CI applies the 46 patches in `patches/` on top of it before building:
+This repository is **patches-only**. The pristine tor source lives in `tor-src/`, and CI applies the 47 patches in `patches/` on top of it before building:
 
 - **Windows build** (`windows-build.yml`) — MSYS2/UCRT64
 - **Android build** (`android-build.yml`) — NDK cross-build
@@ -168,6 +168,7 @@ In short: 32 sets × 4 legs, mode **4** (measured throughput, proportional sprea
 - **Launch-budget refund** and **set rebuild after sole-leg close** — deliberate leg closes refund their launch slot and surviving sets relaunch/rebuild, so a long-lived client never exhausts its leg budget.
 - **TLS ClientHello fragmentation** — client TLS handshakes split the ClientHello into several small TLS records (with TCP_NODELAY) so DPI cannot parse the whole handshake/SNI in one record; always on, no torrc option.
 - **ClientHello SNI pool** — client TLS handshakes use a random SNI from a built-in pool of common whitelisted domains instead of a random `www.<random>.com` host; always on, no torrc option.
+- **Chrome-like TLS fingerprint** — client TLS handshakes use Chrome-like cipher suites, groups, ALPN (`h2,http/1.1`), OCSP request, and per-connection shuffled TLS extensions; always on, no torrc option.
 - **Plumbing next to `tor.exe`** — paths (DataDirectory, transports, GeoIP) resolve relative to the executable.
 
 ## Building
@@ -178,4 +179,4 @@ CI does the building; locally you can reproduce it by applying the patches to `t
 for p in patches/*.patch; do git apply --whitespace=nowarn "$p"; done
 ```
 
-The patches apply cleanly to pristine tor 0.4.9.16 (verified for all 46).
+The patches apply cleanly to pristine tor 0.4.9.16 (verified for all 47).
