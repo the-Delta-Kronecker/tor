@@ -56,17 +56,20 @@ CircuitPriorityHalflife 5
 SocksTimeout 120
 
 # Keep a pool of ready conflux sets. ConfluxSetSelection 4 measures each set's
-# real delivered download speed and spreads new streams in proportion to it,
-# with a built-in 10% floor so no set is starved and every set keeps getting
-# enough traffic to stay measurable. The measurement is a sliding window: a
-# set's speed is the bytes it delivered in the last ConfluxProbeInterval
-# seconds, so old traffic fades out. A set must move at least
-# ConfluxProbeMinBytes in the window or it counts as 0 B/s. Modes 4/5/6 ignore
-# the RTT filters below (they still apply if you switch back to modes 2/3).
-# Mode 5 uses the same measurement but sends every new stream to the fastest
-# set instead, with no floor, so only that set keeps getting traffic (until it
-# fades out). Mode 6 is the hybrid: it behaves exactly like mode 4 until every
-# set's window is full, then exactly like mode 5 (fastest set only).
+# real payload speed (sent + received bytes) and spreads new streams in
+# proportion to it. While any set has no usable measurement, 50% of new streams
+# go to the least-used set so every set gets sampled; once all sets are
+# measured, a 15% exploration share keeps slow sets sampled and the remaining
+# streams are proportional to measured throughput. The measurement is a sliding
+# window: a set's speed is the bytes it exchanged in the last
+# ConfluxProbeInterval seconds, so old traffic fades out. A set must move at
+# least ConfluxProbeMinBytes in the window or it counts as 0 B/s. Modes 4/5/6
+# ignore the RTT filters below (they still apply if you switch back to modes
+# 2/3). Mode 5 uses the same measurement but sends every new stream to the
+# fastest set instead, with no exploration, so only that set keeps getting
+# traffic (until it fades out). Mode 6 is the hybrid: it behaves exactly like
+# mode 4 until every set's window is full, then exactly like mode 5 (fastest
+# set only).
 ConfluxNumSets 32
 ConfluxNumLinkedSets 32
 ConfluxNumLegs 4
@@ -77,7 +80,7 @@ ConfluxProbeInterval 120
 # this fast. Smaller = faster but noisier. 0 = one bucket covering the whole
 # window.
 ConfluxProbeWarmupInterval 2
-ConfluxProbeMinBytes 32768
+ConfluxProbeMinBytes 8192
 # Diagnostics for the measured-throughput mechanism: 0 = off (normal use),
 # 1 = log every measurement window, per-set throughput, candidate weight and the
 # chosen set alongside tor's own logs, 2 = log only those lines and suppress all
@@ -88,7 +91,8 @@ ConfluxProbeMinBytes 32768
 # file, use a target such as:
 #   Log [confluxmthr]notice file conflux-probe.log
 ConfluxProbeLog 0
-ConfluxSetRttPct 25
+# RTT filters apply only to modes 2/3; modes 4/5/6 ignore them.
+# ConfluxSetRttPct 25
 # With more than two legs per set (ConfluxNumLegs above), upstream's conflux
 # scheduler wants cfx_drain_pct 100 so a leg can be switched away from as soon
 # as its in-flight data drains; otherwise switching is blocked.

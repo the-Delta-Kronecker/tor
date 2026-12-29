@@ -2,7 +2,7 @@
 
 A patched build of **tor 0.4.9.16** with the DeltaTor conflux extensions: measured-throughput set selection, sliding-window probing, and speed tuning options that are all settable from `torrc`.
 
-This repository is **patches-only**. The pristine tor source lives in `tor-src/`, and CI applies the 49 patches in `patches/` on top of it before building:
+This repository is **patches-only**. The pristine tor source lives in `tor-src/`, and CI applies the 50 patches in `patches/` on top of it before building:
 
 - **Windows build** (`windows-build.yml`) — MSYS2/UCRT64
 - **Android build** (`android-build.yml`) — NDK cross-build
@@ -39,21 +39,21 @@ Every parameter below is validated in `src/app/config/config.c`. Unless stated o
 | 1 | Round-robin (upstream default) |
 | 2 | Least streams |
 | 3 | Fastest by RTT |
-| 4 | **Measured throughput** — new streams are spread across sets in proportion to their measured speed, with a built-in 10% floor so no set is starved |
-| 5 | **Measured-throughput-fastest** — same measurement, but *every* new stream goes to the single fastest set (no floor) |
-| 6 | **Hybrid** — behaves exactly like 4 until every set's window is full, then exactly like 5 (zero floor) |
+| 4 | **Measured throughput** — while any set is unmeasured, 50% of new streams go to the least-used set; once all are measured, 15% exploration goes to the least-used set and the rest is spread in proportion to measured payload throughput (sent + received) |
+| 5 | **Measured-throughput-fastest** — same measurement, but *every* new stream goes to the single fastest set (no exploration) |
+| 6 | **Hybrid** — behaves exactly like 4 until every set's window is full, then exactly like 5 |
 
 Modes 4/5/6 ignore the RTT filters (`ConfluxSetRttMax`/`ConfluxSetRttPct`); those still apply in modes 2/3.
 
 ### Sliding-window probing (modes 4, 5, 6)
 
-Throughput is measured purely as **delivered bytes in a sliding window**: a set's speed is the bytes it delivered in the last `ConfluxProbeInterval` seconds, divided by the window length. The window slides on a timer at `ConfluxProbeWarmupInterval` granularity (even while the client is idle), and bytes counted between two refreshes are spread evenly over the buckets they belong to.
+Throughput is measured as **payload bytes sent + received in a sliding window**: only RELAY_DATA payload is counted (not control cells), and a set's speed is the bytes it exchanged in the last `ConfluxProbeInterval` seconds divided by the effective window length (the elapsed time until the first full window, then the full window). All window time uses a monotonic clock. The window slides on a timer aligned to bucket boundaries at `ConfluxProbeWarmupInterval` granularity (even while the client is idle), and bytes counted between two refreshes are spread evenly over the buckets they belong to. The timer disarms itself when the measured policy is inactive or there are no client sets.
 
 | Parameter | Range | Default | Meaning |
 |---|---|---|---|
 | `ConfluxProbeInterval` | 0–3600 s | 0 → **30** | Length of the sliding window. **Shipped value: `120`** |
 | `ConfluxProbeWarmupInterval` | 0–3600 s | 0 → single bucket | Bucket/refresh granularity inside the window: the window is recomputed once per bucket on a timer, so ranking changes even while idle. **0 = one bucket covering the whole window** (no intermediate refresh). A value larger than the interval is treated as the whole window. **Shipped value: `2`** |
-| `ConfluxProbeMinBytes` | 0–100000000 | 0 → **32768** | Minimum delivered bytes in the window before a set's estimate is used; **below this the set counts as 0 B/s**. **Shipped value: `32768`** |
+| `ConfluxProbeMinBytes` | 0-100000000 | 0 → **32768** | Minimum payload bytes in the window before a set's estimate is used; **below this the set counts as 0 B/s**. **Shipped value: `8192`** |
 | `ConfluxProbeLog` | 0–3 | 0 | Diagnostics for the `confluxmthr` domain: `0` off, `1` log the mechanism (candidate tables only when they change), `2` log *only* those lines (all other tor log lines suppressed, errors kept), `3` quiet — a summary line per minute. Lines can be routed with e.g. `Log [confluxmthr]notice file conflux-probe.log`. **Shipped value: `0`** |
 
 Bucket geometry: `tick = warmup` if `0 < warmup ≤ interval`, else `tick = interval` (so `warmup = 0` ⇒ a single bucket). The ring is capped at 1024 buckets — beyond that the buckets are widened instead of allocating more memory.
@@ -133,9 +133,9 @@ Both `torrc-windows` and `torrc-android` ship the same DeltaTor values (only `So
 ConfluxNumSets 32                    ConfluxNumLinkedSets 32
 ConfluxNumLegs 4                     ConfluxSetSelection 4
 ConfluxProbeInterval 120             ConfluxProbeWarmupInterval 2
-ConfluxProbeMinBytes 32768           ConfluxProbeLog 0
-ConfluxSetRttPct 25                  ConfluxDrainPct 100
-ConfluxLowExitThreshold 1            ConfluxMaxUnlinkedLegRetry 5
+ConfluxProbeMinBytes 8192            ConfluxProbeLog 0
+ConfluxDrainPct 100                  ConfluxLowExitThreshold 1
+ConfluxMaxUnlinkedLegRetry 5
 
 CircuitCellQueueHigh 1000            CircuitCellQueueLow 64
 OrConnHighWater 262144               OrConnLowWater 32768
@@ -156,7 +156,7 @@ HsDirSpreadFetch 6                   HsIntroNumExtra 2
 GuardMaxSampleSize 1200              GuardMinFilteredSampleSize 30
 ```
 
-In short: 32 sets × 4 legs, mode **4** (measured throughput, proportional spread with a built-in 10% floor), a **120-second** sliding window refreshed every **2 seconds**, sets below **32 KiB** of delivered traffic counting as 0 B/s, plus buffer/congestion/Vegas tuning biased for throughput on high-latency links.
+In short: 32 sets × 4 legs, mode **4** (measured bidirectional payload throughput with adaptive exploration: 50% while unmeasured, 15% once measured), a **120-second** sliding window refreshed every **2 seconds**, sets below **8 KiB** of payload traffic counting as 0 B/s, plus buffer/congestion/Vegas tuning biased for throughput on high-latency links.
 
 ---
 
@@ -181,4 +181,4 @@ CI does the building; locally you can reproduce it by applying the patches to `t
 for p in patches/*.patch; do git apply --whitespace=nowarn "$p"; done
 ```
 
-The patches apply cleanly to pristine tor 0.4.9.16 (verified for all 49).
+The patches apply cleanly to pristine tor 0.4.9.16 (verified for all 50).

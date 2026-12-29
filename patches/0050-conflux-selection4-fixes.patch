@@ -1,0 +1,734 @@
+diff --git a/src/core/or/circuituse.c b/src/core/or/circuituse.c
+index c6d1f5b..9a2b978 100644
+--- a/src/core/or/circuituse.c
++++ b/src/core/or/circuituse.c
+@@ -3445,11 +3445,8 @@ circuit_sent_valid_data(origin_circuit_t *circ, uint16_t relay_body_len)
+       tor_add_u32_nowrap(circ->n_overhead_written_circ_bw,
+                          RELAY_PAYLOAD_SIZE_MAX-relay_body_len);
+ 
+-  /* DeltaTor: accumulate against the conflux set, if any. */
+-  conflux_t *cfx = TO_CIRCUIT(circ)->conflux;
+-  if (cfx) {
+-    cfx->bytes_sent += relay_body_len;
+-  }
++  /* (DeltaTor conflux payload accounting is done only for RELAY_DATA cells in
++   * relay.c via conflux_note_sent_data(), not for every valid cell.) */
+ }
+ 
+ /**
+@@ -3471,9 +3468,6 @@ circuit_read_valid_data(origin_circuit_t *circ, uint16_t relay_body_len)
+       tor_add_u32_nowrap(circ->n_overhead_read_circ_bw,
+                          RELAY_PAYLOAD_SIZE_MAX-relay_body_len);
+ 
+-  /* DeltaTor: accumulate against the conflux set, if any. */
+-  conflux_t *cfx = TO_CIRCUIT(circ)->conflux;
+-  if (cfx) {
+-    cfx->bytes_recv += relay_body_len;
+-  }
++  /* (DeltaTor conflux payload accounting is done only for RELAY_DATA cells in
++   * relay.c via conflux_note_recv_data(), not for every valid cell.) */
+ }
+diff --git a/src/core/or/conflux_pool.c b/src/core/or/conflux_pool.c
+index 300eba7..b290363 100644
+--- a/src/core/or/conflux_pool.c
++++ b/src/core/or/conflux_pool.c
+@@ -43,11 +43,33 @@
+ #include "lib/crypt_ops/crypto_rand.h"
+ #include "lib/crypt_ops/crypto_util.h"
+ #include "lib/evloop/timers.h"
++#include "lib/time/compat_time.h"
+ 
+ /* Indicate if we are shutting down. This is used so we avoid recovering a
+  * conflux set on total shutdown. */
+ static bool shutting_down = false;
+ 
++/** DeltaTor: count payload bytes received by a conflux set.  Called only for
++ * RELAY_COMMAND_DATA cells (not control cells), so the measured throughput
++ * reflects real application traffic. */
++void
++conflux_note_recv_data(const circuit_t *circ, size_t len)
++{
++  if (!circ || !circ->conflux || len == 0)
++    return;
++  circ->conflux->bytes_recv += len;
++}
++
++/** DeltaTor: count payload bytes sent on a conflux set.  Called only for
++ * RELAY_COMMAND_DATA cells. */
++void
++conflux_note_sent_data(const circuit_t *circ, size_t len)
++{
++  if (!circ || !circ->conflux || len == 0)
++    return;
++  circ->conflux->bytes_sent += len;
++}
++
+ /** The pool of client-side conflux_t that are built, linked, and ready
+  * to be used. Indexed by nonce. */
+ static digest256map_t *client_linked_pool;
+@@ -1520,12 +1542,24 @@ conflux_conn_is_keepalive(const entry_connection_t *conn)
+          !strncmp(socks->username, CONFLUX_KEEPALIVE_USERNAME, len);
+ }
+ 
+-/** DeltaTor extension: smoothing floor (percent) for the measured-throughput
+- * set-selection policy. Every candidate set weighs at least this percent of the
+- * fastest measured set, so no set is ever starved and each keeps receiving
+- * enough real traffic to stay measurable (this is the implicit, built-in
+- * exploration; there is no separate explore option). */
+-#define CONFLUX_MTHR_FLOOR_PCT 10
++/** DeltaTor extension: adaptive exploration share (percent) for the measured-
++ * throughput set-selection policy.  While at least one candidate set has no
++ * usable measurement (mthr_bps == 0), this share of new streams goes to the
++ * least-used set so every set gets sampled; once all sets are measured, a
++ * smaller share keeps slow/unlucky sets sampled without diluting the measured
++ * throughput preference.  The remaining streams go to sets in proportion to
++ * their measured throughput. */
++#define CONFLUX_MTHR_EXPLORE_UNMEASURED_PCT 50
++#define CONFLUX_MTHR_EXPLORE_MEASURED_PCT 15
++
++/** Saturating unsigned 64-bit addition. */
++static uint64_t
++conflux_mthr_add_sat(uint64_t a, uint64_t b)
++{
++  if (UINT64_MAX - a < b)
++    return UINT64_MAX;
++  return a + b;
++}
+ 
+ /** DeltaTor extension: with ConfluxProbeLog 3, emit at most one summary line
+  * per this many seconds. Like the rest of the probe this is produced lazily,
+@@ -1538,7 +1572,7 @@ static struct {
+   uint64_t windows;
+   uint64_t rolls;
+   uint64_t picks;
+-  time_t since;
++  uint64_t since;
+ } conflux_mthr_stats;
+ 
+ /** DeltaTor extension: true when ConfluxProbeLog asks for the detailed
+@@ -1678,51 +1712,102 @@ conflux_mthr_window_geometry(uint64_t *tick_out, uint64_t *slots_out)
+ 
+ /** DeltaTor extension: forward declaration, so the periodic refresh can be
+  * wired up before the window update itself is defined. */
+-static void conflux_mthr_update_window(conflux_t *cfx, time_t now);
++static void conflux_mthr_update_window(conflux_t *cfx, uint64_t now);
++
++/** DeltaTor extension: monotonic seconds since the first call.  All
++ * measured-throughput window arithmetic uses this clock so NTP steps, manual
++ * clock changes, and sleep/resume cannot corrupt the bucket ring. */
++static uint64_t
++conflux_mthr_now_seconds(void)
++{
++  static bool initialized = false;
++  static monotime_coarse_t start;
++  monotime_coarse_t now;
++  int64_t msec;
++
++  if (!initialized) {
++    monotime_coarse_get(&start);
++    initialized = true;
++  }
++  monotime_coarse_get(&now);
++  msec = monotime_coarse_diff_msec(&start, &now);
++  if (msec < 0)
++    msec = 0;
++  return (uint64_t)msec / 1000;
++}
+ 
+ /** DeltaTor extension: the timer that keeps every measured set's window moving
+  * on its own, so the ring turns over and the ranking is refreshed at
+  * ConfluxProbeWarmupInterval granularity instead of only at the next pick.
+  * Created the first time a set is measured and freed with the pool. */
+ static tor_timer_t *conflux_mthr_timer = NULL;
++/** Whether the timer is currently scheduled (it can be allocated but disarmed
++ * while the measured policy is inactive or the pools are empty). */
++static bool conflux_mthr_timer_armed = false;
+ 
+-/** DeltaTor extension: arm the refresh timer for the next bucket. Using the
+- * bucket length as the period means a bucket turns over exactly when the timer
+- * fires, so no bucket is ever skipped. */
++/** DeltaTor extension: arm the refresh timer for the next absolute bucket
++ * boundary of the monotonic clock, so timer ticks line up with the ring's
++ * bucket turns instead of drifting with relative scheduling. */
+ static void
+ conflux_mthr_timer_schedule(void)
+ {
+   uint64_t tick = 0;
++  uint64_t now, delay;
++  struct timeval tv;
++
++  if (!conflux_mthr_timer)
++    return;
++
+   conflux_mthr_window_geometry(&tick, NULL);
++  now = conflux_mthr_now_seconds();
++  delay = tick - (now % tick);
++  if (delay == 0)
++    delay = tick;
+ 
+-  struct timeval tv;
+-  tv.tv_sec = (long)tick;
++  tv.tv_sec = (long)delay;
+   tv.tv_usec = 0;
+   timer_schedule(conflux_mthr_timer, &tv);
++  conflux_mthr_timer_armed = true;
+ }
+ 
+ /** DeltaTor extension: periodic window refresh. Advances every client set's
+  * sliding window -- including sets still waiting to be linked, so they are
+  * measured by the time they become candidates -- and re-arms itself for the
+  * next bucket. Only the client pools matter: set selection for new streams is a
+- * client-side decision. */
++ * client-side decision. The timer disarms itself when the measured policy is
++ * not active or there are no client sets, and is re-armed on demand. */
+ static void
+ conflux_mthr_timer_cb(tor_timer_t *timer, void *arg,
+                       const struct monotime_t *now_mono)
+ {
++  uint64_t now;
++  bool have_sets;
++
+   (void)timer;
+   (void)arg;
+   (void)now_mono;
+ 
+   if (shutting_down) {
+-    /* Do not re-arm: the pools are about to go away. */
+     if (conflux_mthr_timer) {
+       timer_disable(conflux_mthr_timer);
+     }
++    conflux_mthr_timer_armed = false;
++    return;
++  }
++
++  have_sets =
++    (client_linked_pool && digest256map_size(client_linked_pool) > 0) ||
++    (client_unlinked_pool && digest256map_size(client_unlinked_pool) > 0);
++  if (!have_sets ||
++      !conflux_policy_is_measured(conflux_params_get_set_selection())) {
++    if (conflux_mthr_timer) {
++      timer_disable(conflux_mthr_timer);
++    }
++    conflux_mthr_timer_armed = false;
+     return;
+   }
+ 
+-  const time_t now = time(NULL);
++  now = conflux_mthr_now_seconds();
+ 
+   if (client_linked_pool) {
+     DIGEST256MAP_FOREACH(client_linked_pool, key, conflux_t *, cfx) {
+@@ -1742,20 +1827,20 @@ conflux_mthr_timer_cb(tor_timer_t *timer, void *arg,
+   conflux_mthr_timer_schedule();
+ }
+ 
+-/** DeltaTor extension: start the periodic refresh if it is not running yet.
+- * Called the first time a set opens a measurement window, so an idle client or
+- * one that does not use ConfluxSetSelection 4/5/6 never gets a timer. */
++/** DeltaTor extension: start the periodic refresh if it is not running/armed
++ * yet. Called whenever a measured set is updated, so an idle client or one
++ * that does not use ConfluxSetSelection 4/5/6 never gets an armed timer. */
+ static void
+ conflux_mthr_timer_start(void)
+ {
+-  if (conflux_mthr_timer) {
+-    return;
+-  }
+-  conflux_mthr_timer = timer_new(conflux_mthr_timer_cb, NULL);
+   if (!conflux_mthr_timer) {
+-    return;
++    conflux_mthr_timer = timer_new(conflux_mthr_timer_cb, NULL);
++    if (!conflux_mthr_timer)
++      return;
++  }
++  if (!conflux_mthr_timer_armed) {
++    conflux_mthr_timer_schedule();
+   }
+-  conflux_mthr_timer_schedule();
+ }
+ 
+ /** DeltaTor extension: stop and free the periodic refresh. Safe to call more
+@@ -1767,28 +1852,29 @@ conflux_mthr_timer_stop(void)
+     timer_disable(conflux_mthr_timer);
+     timer_free(conflux_mthr_timer); /* sets conflux_mthr_timer to NULL */
+   }
++  conflux_mthr_timer_armed = false;
+ }
+ 
+-/** DeltaTor extension: fold the set's cumulative delivered-byte counter into its
+- * sliding-window throughput estimate. The window is the last
++/** DeltaTor extension: fold the set's cumulative sent+received payload byte
++ * counter into its sliding-window throughput estimate. The window is the last
+  * ConfluxProbeInterval seconds, divided into ConfluxProbeWarmupInterval-second
+  * buckets (a single bucket covering the whole window when the warm-up interval
+- * is 0 or larger than the window). The estimate is the bytes delivered in the
+- * window divided by its length, so idle time counts against a set just like it
+- * would for any other measurement; there is no separate active-time correction
+- * and no smoothing across windows. It only reads the set's cumulative counter
+- * (bytes_recv), so no per-cell accounting is needed. It runs on a timer at the
+- * bucket granularity (see conflux_mthr_timer_cb) and also at pick time, which
+- * keeps the value exact right when a stream is placed. `now` is in seconds
+- * since epoch. */
++ * is 0 or larger than the window). The estimate is the bytes exchanged in the
++ * window divided by the effective window length: until the first full window
++ * has elapsed the elapsed time since the ring was opened is used instead of
++ * the full window, so a new set is not artificially under-estimated. All time
++ * arithmetic uses monotonic seconds (conflux_mthr_now_seconds()). It runs on a
++ * timer at the bucket granularity and also at pick time, which keeps the value
++ * exact right when a stream is placed. */
+ static void
+-conflux_mthr_update_window(conflux_t *cfx, time_t now)
++conflux_mthr_update_window(conflux_t *cfx, uint64_t now)
+ {
+   const uint64_t interval = (uint64_t) conflux_params_get_probe_interval();
+   const uint64_t min_bytes = (uint64_t) conflux_params_get_probe_min_bytes();
+   const int probe_log = conflux_params_get_probe_log();
+-
++  uint64_t total_bytes;
+   uint64_t tick = 0, slots = 0;
++
+   conflux_mthr_window_geometry(&tick, &slots);
+ 
+   /* If the parameters changed at runtime, drop the old ring and start over. */
+@@ -1797,6 +1883,8 @@ conflux_mthr_update_window(conflux_t *cfx, time_t now)
+     tor_free(cfx->mthr_buckets);
+   }
+ 
++  total_bytes = conflux_mthr_add_sat(cfx->bytes_recv, cfx->bytes_sent);
++
+   if (!cfx->mthr_buckets) {
+     /* First time this set is measured: create the ring and give it an id for
+      * the diagnostic lines. The current bucket starts now, so the first window
+@@ -1804,9 +1892,9 @@ conflux_mthr_update_window(conflux_t *cfx, time_t now)
+     cfx->mthr_buckets = tor_malloc_zero(slots * sizeof(uint64_t));
+     cfx->mthr_bucket_slots = slots;
+     cfx->mthr_bucket_tick = tick;
+-    cfx->mthr_bucket_last = (uint64_t) now / tick;
+-    cfx->mthr_prev_recv = cfx->bytes_recv;
+-    cfx->mthr_opened = (uint64_t) now;
++    cfx->mthr_bucket_last = now / tick;
++    cfx->mthr_prev_bytes = total_bytes;
++    cfx->mthr_opened = now;
+     cfx->mthr_window_full = false;
+     cfx->mthr_bps = 0;
+     cfx->mthr_id = conflux_mthr_next_id++;
+@@ -1816,25 +1904,25 @@ conflux_mthr_update_window(conflux_t *cfx, time_t now)
+     if (probe_log) {
+       log_notice(LD_CONFLUXMTHR,
+                  "ConfluxProbe set#%"PRIu64" window opened: recv=%"PRIu64"B "
+-                 "interval=%"PRIu64"s bucket=%"PRIu64"s slots=%"PRIu64" "
+-                 "min_bytes=%"PRIu64"B",
+-                 cfx->mthr_id, cfx->bytes_recv, interval, tick, slots,
+-                 min_bytes);
++                 "sent=%"PRIu64"B interval=%"PRIu64"s bucket=%"PRIu64"s "
++                 "slots=%"PRIu64" min_bytes=%"PRIu64"B",
++                 cfx->mthr_id, cfx->bytes_recv, cfx->bytes_sent, interval,
++                 tick, slots, min_bytes);
+     }
+     return;
+   }
+ 
+-  const uint64_t now_tick = (uint64_t) now / tick;
++  const uint64_t now_tick = now / tick;
+   if (now_tick < cfx->mthr_bucket_last) {
+-    /* Wall clock went backwards; ignore this sample rather than corrupt the
+-     * ring. The cumulative counter is re-baselined so the next sample is exact. */
+-    cfx->mthr_prev_recv = cfx->bytes_recv;
++    /* Monotonic time should not go backwards; ignore this sample and
++     * re-baseline the byte counter just in case. */
++    cfx->mthr_prev_bytes = total_bytes;
+     return;
+   }
+ 
+-  const uint64_t delta = (cfx->bytes_recv >= cfx->mthr_prev_recv) ?
+-    cfx->bytes_recv - cfx->mthr_prev_recv : 0;
+-  cfx->mthr_prev_recv = cfx->bytes_recv;
++  const uint64_t delta = (total_bytes >= cfx->mthr_prev_bytes) ?
++    total_bytes - cfx->mthr_prev_bytes : 0;
++  cfx->mthr_prev_bytes = total_bytes;
+ 
+   const uint64_t old_last = cfx->mthr_bucket_last;
+   /* The ring was (re)built from the geometry computed at the top of this
+@@ -1874,26 +1962,36 @@ conflux_mthr_update_window(conflux_t *cfx, time_t now)
+     if (abs_b + rem > now_tick) {
+       add++;
+     }
+-    cfx->mthr_buckets[abs_b % slots] += add;
++    cfx->mthr_buckets[abs_b % slots] =
++      conflux_mthr_add_sat(cfx->mthr_buckets[abs_b % slots], add);
+   }
+ 
+   uint64_t sum = 0;
+   for (uint64_t i = 0; i < cfx->mthr_bucket_slots; i++) {
+-    sum += cfx->mthr_buckets[i];
++    sum = conflux_mthr_add_sat(sum, cfx->mthr_buckets[i]);
++  }
++
++  const uint64_t full_window =
++    cfx->mthr_bucket_slots * cfx->mthr_bucket_tick;
++  const uint64_t elapsed = (now >= cfx->mthr_opened) ?
++    now - cfx->mthr_opened : 0;
++  uint64_t effective_window = full_window;
++  if (elapsed > 0 && elapsed < full_window) {
++    effective_window = elapsed;
++  }
++  if (effective_window == 0) {
++    effective_window = 1;
+   }
+ 
+-  /* The window is a little wider than ConfluxProbeInterval when it does not
+-   * divide evenly by the bucket length; that only scales every set equally. */
+-  const uint64_t window = cfx->mthr_bucket_slots * cfx->mthr_bucket_tick;
+   if (sum >= min_bytes) {
+-    cfx->mthr_bps = sum / window;
++    cfx->mthr_bps = sum / effective_window;
+   } else {
+-    /* Too little traffic in the window to trust: treat the set as 0 B/s. In
+-     * the weighted policy the floor still gets it sampled again. */
++    /* Too little traffic in the window to trust: treat the set as 0 B/s.
++     * The weighted policy's exploration share still samples it again. */
+     cfx->mthr_bps = 0;
+   }
+ 
+-  if ((uint64_t) now >= cfx->mthr_opened + interval) {
++  if (elapsed >= full_window) {
+     cfx->mthr_window_full = true;
+   }
+ 
+@@ -1901,29 +1999,33 @@ conflux_mthr_update_window(conflux_t *cfx, time_t now)
+     log_notice(LD_CONFLUXMTHR,
+                "ConfluxProbe set#%"PRIu64" window: t=%"PRIu64"s "
+                "bytes=%"PRIu64"B window=%"PRIu64"s bps=%"PRIu64"B/s%s",
+-               cfx->mthr_id, (uint64_t) now - cfx->mthr_opened, sum, window,
++               cfx->mthr_id, elapsed, sum, effective_window,
+                cfx->mthr_bps, cfx->mthr_window_full ? " (full)" : "");
+   }
++
++  /* Keep the timer armed in case it was disarmed while another policy was
++   * active or the pools were empty. */
++  conflux_mthr_timer_start();
+ }
+ 
+ /** DeltaTor extension: emit the periodic ConfluxProbeLog 3 summary line, which
+  * replaces the per-event lines of levels 1 and 2. Like the rest of the probe it
+  * is produced lazily, when a stream is placed, so the line appears at most once
+  * per CONFLUX_MTHR_SUMMARY_SECS and only while the client is active. `weighted`
+- * selects the weighted-policy wording (floor and total weight) versus the
+- * pure-exploit wording; floor/total are ignored when it is false. */
++ * selects the weighted-policy wording (exploration percent and total measured
++ * bps) versus the pure-exploit wording; explore_pct/total_bps are ignored when
++ * it is false. */
+ static void
+ conflux_mthr_maybe_log_summary(const smartlist_t *cands, int n, bool weighted,
+-                               uint64_t floor, uint64_t total,
+-                               uint64_t chosen_id, time_t now)
++                               uint64_t explore_pct, uint64_t total_bps,
++                               uint64_t chosen_id, uint64_t now)
+ {
+   if (conflux_mthr_stats.since == 0) {
+     conflux_mthr_stats.since = now;
+     return;
+   }
+   if (now < conflux_mthr_stats.since ||
+-      (uint64_t)(now - conflux_mthr_stats.since) <
+-      CONFLUX_MTHR_SUMMARY_SECS) {
++      now - conflux_mthr_stats.since < CONFLUX_MTHR_SUMMARY_SECS) {
+     return;
+   }
+ 
+@@ -1944,19 +2046,19 @@ conflux_mthr_maybe_log_summary(const smartlist_t *cands, int n, bool weighted,
+     log_notice(LD_CONFLUXMTHR,
+                "ConfluxProbe summary: t=%"PRIu64"s windows=%"PRIu64" "
+                "rolls=%"PRIu64" picks=%"PRIu64" candidates=%d "
+-               "top=set#%"PRIu64" top_bps=%"PRIu64"B/s floor=%"PRIu64" "
+-               "total_weight=%"PRIu64" zero_sets=%d last=set#%"PRIu64,
+-               (uint64_t)(now - conflux_mthr_stats.since),
++               "top=set#%"PRIu64" top_bps=%"PRIu64"B/s explore_pct=%"PRIu64
++               "%% total_bps=%"PRIu64"B/s zero_sets=%d last=set#%"PRIu64,
++               now - conflux_mthr_stats.since,
+                conflux_mthr_stats.windows, conflux_mthr_stats.rolls,
+-               conflux_mthr_stats.picks, n, top_id, top_bps, floor, total, zero,
+-               chosen_id);
++               conflux_mthr_stats.picks, n, top_id, top_bps, explore_pct,
++               total_bps, zero, chosen_id);
+   } else {
+     log_notice(LD_CONFLUXMTHR,
+                "ConfluxProbe summary: t=%"PRIu64"s windows=%"PRIu64" "
+                "rolls=%"PRIu64" picks=%"PRIu64" candidates=%d "
+                "top=set#%"PRIu64" top_bps=%"PRIu64"B/s (exploit) "
+                "zero_sets=%d last=set#%"PRIu64,
+-               (uint64_t)(now - conflux_mthr_stats.since),
++               now - conflux_mthr_stats.since,
+                conflux_mthr_stats.windows, conflux_mthr_stats.rolls,
+                conflux_mthr_stats.picks, n, top_id, top_bps, zero,
+                chosen_id);
+@@ -1970,7 +2072,7 @@ conflux_mthr_maybe_log_summary(const smartlist_t *cands, int n, bool weighted,
+  * Shared by the measured-throughput selection policies (4, 5 and 6) before they
+  * pick. */
+ static void
+-conflux_mthr_roll_all(smartlist_t *cands, time_t now)
++conflux_mthr_roll_all(smartlist_t *cands, uint64_t now)
+ {
+   SMARTLIST_FOREACH_BEGIN(cands, conflux_set_candidate_t *, c) {
+     conflux_mthr_update_window(c->cfx, now);
+@@ -1993,57 +2095,67 @@ conflux_mthr_any_not_full(const smartlist_t *cands)
+   return false;
+ }
+ 
+-/** DeltaTor extension: weighted pick (ConfluxSetSelection 4). Spread new
+- * streams across the candidate sets in proportion to each set's measured real
+- * download throughput, plus a small floor so no set is ever starved and every
+- * set keeps getting fresh measurements. */
++/** DeltaTor extension: weighted pick (ConfluxSetSelection 4). Spend a bounded
++ * share of new streams on exploration (to the least-used set) so every set
++ * keeps getting sampled; while any set is unmeasured the exploration share is
++ * larger. The remaining streams are distributed in proportion to each set's
++ * measured bidirectional payload throughput. */
+ static void
+-conflux_mthr_pick_weighted(smartlist_t *cands, int n, int probe_log, time_t now,
+-                           int *picked)
++conflux_mthr_pick_weighted(smartlist_t *cands, int n, int probe_log,
++                           uint64_t now, int *picked)
+ {
+-  uint64_t max_bps = 0;
++  uint64_t total_bps = 0;
++  uint64_t least_total = UINT64_MAX;
++  size_t least_active = SIZE_MAX;
++  int least_idx = 0;
++  bool any_unmeasured = false;
++  uint64_t explore_pct, roll;
++
+   SMARTLIST_FOREACH_BEGIN(cands, conflux_set_candidate_t *, c) {
+-    if (c->cfx->mthr_bps > max_bps) {
+-      max_bps = c->cfx->mthr_bps;
++    if (c->cfx->mthr_bps == 0)
++      any_unmeasured = true;
++    total_bps = conflux_mthr_add_sat(total_bps, c->cfx->mthr_bps);
++    if (c->total_streams < least_total ||
++        (c->total_streams == least_total &&
++         c->num_streams < least_active)) {
++      least_total = c->total_streams;
++      least_active = c->num_streams;
++      least_idx = c_sl_idx;
+     }
+   } SMARTLIST_FOREACH_END(c);
+ 
+-  /* Floor = CONFLUX_MTHR_FLOOR_PCT% of the fastest set. With nothing
+-   * measured yet every weight is equal, so new streams spread uniformly
+-   * and every set is sampled. */
+-  uint64_t floor = 1;
+-  if (max_bps > 0) {
+-    floor = max_bps * CONFLUX_MTHR_FLOOR_PCT / 100;
+-    if (floor == 0) {
+-      floor = 1;
+-    }
+-  }
+-
+-  uint64_t total = 0;
+-  SMARTLIST_FOREACH_BEGIN(cands, conflux_set_candidate_t *, c) {
+-    total += c->cfx->mthr_bps + floor;
+-  } SMARTLIST_FOREACH_END(c);
++  explore_pct = any_unmeasured ? CONFLUX_MTHR_EXPLORE_UNMEASURED_PCT :
++                                 CONFLUX_MTHR_EXPLORE_MEASURED_PCT;
++  roll = crypto_rand_uint64(100);
+ 
+-  const uint64_t r = crypto_rand_uint64(total);
++  if (roll < explore_pct) {
++    *picked = least_idx;
++  } else if (total_bps == 0) {
++    *picked = (int)crypto_rand_uint64((uint64_t)n);
++  } else {
++    const uint64_t r = crypto_rand_uint64(total_bps);
++    uint64_t acc = 0;
++    bool chose = false;
++    *picked = 0;
++    SMARTLIST_FOREACH_BEGIN(cands, conflux_set_candidate_t *, c) {
++      acc = conflux_mthr_add_sat(acc, c->cfx->mthr_bps);
++      if (!chose && r < acc) {
++        *picked = c_sl_idx;
++        chose = true;
++      }
++    } SMARTLIST_FOREACH_END(c);
++  }
+ 
+   if (conflux_mthr_detailed_logs(probe_log)) {
+-    conflux_mthr_log_candidates(cands, n, true, floor);
++    conflux_mthr_log_candidates(cands, n, true, 0);
+     log_notice(LD_CONFLUXMTHR,
+-               "ConfluxProbe pick: candidates=%d max_bps=%"PRIu64"B/s "
+-               "floor=%"PRIu64" total_weight=%"PRIu64" roll=%"PRIu64,
+-               n, max_bps, floor, total, r);
++               "ConfluxProbe pick: candidates=%d total_bps=%"PRIu64"B/s "
++               "explore_pct=%"PRIu64"%% roll=%"PRIu64" explore=%d "
++               "chosen=set#%"PRIu64,
++               n, total_bps, explore_pct, roll, roll < explore_pct,
++               smartlist_get(cands, *picked)->cfx->mthr_id);
+   }
+ 
+-  uint64_t acc = 0;
+-  bool chose = false;
+-  SMARTLIST_FOREACH_BEGIN(cands, conflux_set_candidate_t *, c) {
+-    acc += c->cfx->mthr_bps + floor;
+-    if (!chose && r < acc) {
+-      *picked = c_sl_idx;
+-      chose = true;
+-    }
+-  } SMARTLIST_FOREACH_END(c);
+-
+   if (probe_log) {
+     const conflux_set_candidate_t *chosen = smartlist_get(cands, *picked);
+     conflux_mthr_stats.picks++;
+@@ -2052,7 +2164,7 @@ conflux_mthr_pick_weighted(smartlist_t *cands, int n, int probe_log, time_t now,
+                  "ConfluxProbe chose set#%"PRIu64" bps=%"PRIu64"B/s",
+                  chosen->cfx->mthr_id, chosen->cfx->mthr_bps);
+     } else {
+-      conflux_mthr_maybe_log_summary(cands, n, true, floor, total,
++      conflux_mthr_maybe_log_summary(cands, n, true, explore_pct, total_bps,
+                                      chosen->cfx->mthr_id, now);
+     }
+   }
+@@ -2063,8 +2175,8 @@ conflux_mthr_pick_weighted(smartlist_t *cands, int n, int probe_log, time_t now,
+  * throughput; while nothing has been measured yet, spread uniformly at random
+  * so every set is sampled and a fastest one can be found. */
+ static void
+-conflux_mthr_pick_exploit(smartlist_t *cands, int n, int probe_log, time_t now,
+-                          int *picked)
++conflux_mthr_pick_exploit(smartlist_t *cands, int n, int probe_log,
++                          uint64_t now, int *picked)
+ {
+   uint64_t max_bps = 0;
+   int fastest = 0;
+@@ -2178,7 +2290,8 @@ conflux_pick_set_from_candidates(smartlist_t *cands, bool keepalive_balance,
+       /* DeltaTor: measured-throughput selection (4, 5 and 6). All three share
+        * the same per-set measurement, so roll every candidate's window first
+        * and only then decide how to turn the estimates into a choice. */
+-      conflux_mthr_roll_all(cands, now);
++      const uint64_t mono_now = conflux_mthr_now_seconds();
++      conflux_mthr_roll_all(cands, mono_now);
+ 
+       bool exploit;
+       if (policy == CONFLUX_SET_SELECT_MEASURED_FASTEST) {
+@@ -2205,9 +2318,9 @@ conflux_pick_set_from_candidates(smartlist_t *cands, bool keepalive_balance,
+       }
+ 
+       if (exploit) {
+-        conflux_mthr_pick_exploit(cands, n, probe_log, now, &picked);
++        conflux_mthr_pick_exploit(cands, n, probe_log, mono_now, &picked);
+       } else {
+-        conflux_mthr_pick_weighted(cands, n, probe_log, now, &picked);
++        conflux_mthr_pick_weighted(cands, n, probe_log, mono_now, &picked);
+       }
+     } else {
+       /* CONFLUX_SET_SELECT_FIRST and anything unknown: first candidate. */
+diff --git a/src/core/or/conflux_pool.h b/src/core/or/conflux_pool.h
+index a2f50c0..2957ab2 100644
+--- a/src/core/or/conflux_pool.h
++++ b/src/core/or/conflux_pool.h
+@@ -40,6 +40,12 @@ void conflux_process_linked(circuit_t *circ, crypt_path_t *layer_hint,
+                             const relay_msg_t *msg);
+ void conflux_process_linked_ack(circuit_t *circ);
+ 
++/* DeltaTor: per-set payload accounting used by the measured-throughput
++ * selection policy.  Only RELAY_DATA payload bytes are counted here, never
++ * control cells. */
++void conflux_note_recv_data(const circuit_t *circ, size_t len);
++void conflux_note_sent_data(const circuit_t *circ, size_t len);
++
+ typedef struct conflux_t conflux_t;
+ void conflux_log_set(int loglevel, const conflux_t *cfx, bool is_client);
+ 
+diff --git a/src/core/or/conflux_st.h b/src/core/or/conflux_st.h
+index 1815ffc..1b8cc48 100644
+--- a/src/core/or/conflux_st.h
++++ b/src/core/or/conflux_st.h
+@@ -151,15 +151,16 @@ struct conflux_t {
+    * 5 and 6). The window is the last ConfluxProbeInterval seconds, divided into
+    * ConfluxProbeWarmupInterval-second buckets; mthr_buckets is that ring,
+    * mthr_bucket_slots its length, mthr_bucket_tick the bucket length in
+-   * seconds, mthr_bucket_last the absolute bucket index (now / tick) of the
+-   * newest bucket touched, and mthr_prev_recv the cumulative delivered-bytes
+-   * snapshot taken at the previous update. mthr_bps is derived from the ring:
+-   * the bytes delivered in the window divided by its length. */
++   * seconds, mthr_bucket_last the absolute bucket index (monotonic now / tick)
++   * of the newest bucket touched, and mthr_prev_bytes the cumulative
++   * sent+received payload bytes snapshot taken at the previous update. mthr_bps
++   * is derived from the ring: the bytes exchanged in the window divided by its
++   * length. */
+   uint64_t *mthr_buckets;
+   uint64_t mthr_bucket_slots;
+   uint64_t mthr_bucket_tick;
+   uint64_t mthr_bucket_last;
+-  uint64_t mthr_prev_recv;
++  uint64_t mthr_prev_bytes;
+   uint64_t mthr_bps;
+ 
+   /** DeltaTor: wall-clock second at which the ring was created, and whether it
+diff --git a/src/core/or/relay.c b/src/core/or/relay.c
+index 528981c..f69e323 100644
+--- a/src/core/or/relay.c
++++ b/src/core/or/relay.c
+@@ -711,6 +711,9 @@ relay_send_command_from_edge_,(streamid_t stream_id, circuit_t *orig_circ,
+     /* Let's assume we're well-behaved: Anything that we decide to send is
+      * valid, delivered data. */
+     circuit_sent_valid_data(origin_circ, msg_body_len);
++    if (relay_command == RELAY_COMMAND_DATA) {
++      conflux_note_sent_data(circ, msg_body_len);
++    }
+   }
+ 
+   int ret = circuit_package_relay_cell(&cell, circ, cell_direction,
+@@ -1709,6 +1712,7 @@ handle_relay_msg(const relay_msg_t *msg, circuit_t *circ,
+           if (connection_half_edge_is_valid_data(ocirc->half_streams,
+                                                  msg->stream_id)) {
+             circuit_read_valid_data(ocirc, msg->length);
++            conflux_note_recv_data(circ, msg->length);
+             log_info(domain,
+                      "data cell on circ %u valid on half-closed "
+                      "stream id %d", ocirc->global_identifier, msg->stream_id);
+@@ -1732,6 +1736,7 @@ handle_relay_msg(const relay_msg_t *msg, circuit_t *circ,
+       /* Total all valid application bytes delivered */
+       if (CIRCUIT_IS_ORIGIN(circ) && msg->length > 0) {
+         circuit_read_valid_data(TO_ORIGIN_CIRCUIT(circ), msg->length);
++        conflux_note_recv_data(circ, msg->length);
+       }
+ 
+       /* For onion service connection, update the metrics. */
+diff --git a/src/test/test_conflux_pool.c b/src/test/test_conflux_pool.c
+index 4f1627d..ee7636a 100644
+--- a/src/test/test_conflux_pool.c
++++ b/src/test/test_conflux_pool.c
+@@ -1984,7 +1984,34 @@ test_conflux_link_relay_side_checks(void *arg)
+   UNMOCK(circuit_mark_for_close_);
+ }
+ 
++static void
++test_conflux_payload_accounting(void *arg)
++{
++  circuit_t circ;
++  conflux_t cfx;
++  (void)arg;
++
++  memset(&circ, 0, sizeof(circ));
++  memset(&cfx, 0, sizeof(cfx));
++  circ.conflux = &cfx;
++
++  conflux_note_recv_data(&circ, 1000);
++  conflux_note_recv_data(&circ, 234);
++  conflux_note_sent_data(&circ, 500);
++  conflux_note_sent_data(&circ, 0);
++  conflux_note_recv_data(NULL, 77);
++  conflux_note_sent_data(NULL, 77);
++
++  tt_u64_op(cfx.bytes_recv, OP_EQ, 1234);
++  tt_u64_op(cfx.bytes_sent, OP_EQ, 500);
++
++ done:
++  ;
++}
++
+ struct testcase_t conflux_pool_tests[] = {
++  { "payload_accounting", test_conflux_payload_accounting,
++    TT_FORK, NULL, NULL },
+   { "cross_cancel_channel", test_conflux_cross_cancel_channel,
+     TT_FORK, &helper_pubsub_setup, NULL },
+   { "measurement_cleanup", test_conflux_measurement_cleanup,
