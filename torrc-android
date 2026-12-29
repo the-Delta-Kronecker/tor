@@ -53,8 +53,8 @@ SocksTimeout 30
 # window: a set's speed is the bytes it exchanged in the last
 # ConfluxProbeInterval seconds, so old traffic fades out. A set must move at
 # least ConfluxProbeMinBytes in the window or it counts as 0 B/s. Modes 4/5/6
-# ignore the RTT filters below (they still apply if you switch back to modes
-# 2/3). Mode 5 uses the same measurement but sends every new stream to the
+# ignore the RTT filters below (they still apply in modes 0-3). Mode 5 uses
+# the same measurement but sends every new stream to the
 # fastest set instead, with no exploration, so only that set keeps getting
 # traffic (until it fades out). Mode 6 is the hybrid: it behaves exactly like
 # mode 4 until every set's window is full, then exactly like mode 5 (fastest
@@ -66,13 +66,17 @@ ConfluxNumSets 32
 ConfluxNumLinkedSets 32
 ConfluxNumLegs 4
 ConfluxSetSelection 4
-ConfluxProbeInterval 120
+ConfluxProbeInterval 180
 # Refresh the sliding window every N seconds (the last ConfluxProbeInterval
 # seconds are split into buckets of this length) so the weights/ranking react
 # this fast. Smaller = faster but noisier. 0 = one bucket covering the whole
 # window.
-ConfluxProbeWarmupInterval 2
+ConfluxProbeWarmupInterval 5
 ConfluxProbeMinBytes 8192
+# Per-set out-of-order queue cap. 32 MiB is well above the maximum normal
+# in-flight data for 4 legs (even at the slow-start cwnd cap) while bounding
+# worst-case memory; above this a set is closed instead of queuing forever.
+ConfluxMaxOooqBytes 33554432
 # Diagnostics for the measured-throughput mechanism: 0 = off (normal use),
 # 1 = log every measurement window, per-set throughput, candidate weight and the
 # chosen set alongside tor's own logs, 2 = log only those lines and suppress all
@@ -102,9 +106,13 @@ ConfluxLowExitThreshold 1
 # connection so high-latency links stay busy instead of going idle between
 # scheduler runs (costs memory).
 CircuitCellQueueHigh 1000
-CircuitCellQueueLow 64
+# Resume stream reading at 256/1000 instead of waiting until almost empty, so
+# a blocked circuit stays continuously fed rather than draining in bursts.
+CircuitCellQueueLow 256
 OrConnHighWater 262144
-OrConnLowWater 32768
+# Resume OR-connection writes earlier (64 KiB) to keep the socket busy without
+# increasing the high-water memory ceiling.
+OrConnLowWater 65536
 
 # DeltaTor speed tuning: congestion window. Start with a bigger window, grow it
 # faster and never let it collapse, so uploads ramp up sooner.
@@ -142,6 +150,9 @@ CongestionControlVegasAlphaExit 230
 CongestionControlVegasBetaExit 300
 CongestionControlVegasGammaExit 230
 CongestionControlVegasDeltaExit 380
+# Keep the faster RFC3742 slow-start growth up to 1200 cells instead of the
+# consensus 600 before limiting it, then hard-cap at 8192.
+CongestionControlVegasSsCapExit 1200
 CongestionControlVegasSsMax 8192
 CongestionControlVegasCwndFullMinPct 20
 CongestionControlVegasCwndFullGap 8

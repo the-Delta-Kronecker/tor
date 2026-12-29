@@ -27,7 +27,7 @@ Every parameter below is validated in `src/app/config/config.c`. Unless stated o
 | `ConfluxSetRttPct` | 0–100 % | 0 | Restrict new streams to the best N% of sets by RTT (keeps at least one set) |
 | `ConfluxDrainPct` | 0–255 | 0 (consensus) | Leg drain percent required before a leg switch; 100 lets a leg be swapped as soon as its in-flight data drains |
 | `ConfluxLowExitThreshold` | 0–100 % | 0 (consensus) | Exit-support ratio below which only one prebuilt set is built; `1` keeps the full pool |
-| `ConfluxMaxOooqBytes` | ≥ 0 bytes | 0 (consensus) | Max bytes buffered per conflux out-of-order queue before the set is closed |
+| `ConfluxMaxOooqBytes` | ≥ 0 bytes | 0 (consensus) | Max bytes buffered per conflux out-of-order queue before the set is closed. **Shipped: `33554432` (32 MiB)** |
 | `ConfluxMaxUnlinkedLegRetry` | 0–255 | 0 (consensus) | Max retries for an unlinked leg before the set gives up |
 | `ConfluxMaxLegsSet` | 0 or 3–255 | 0 (consensus) | Max legs a set may link with; `ConfluxNumLegs` is clamped to it |
 
@@ -51,8 +51,8 @@ Throughput is measured as **payload bytes sent + received in a sliding window**:
 
 | Parameter | Range | Default | Meaning |
 |---|---|---|---|
-| `ConfluxProbeInterval` | 0–3600 s | 0 → **30** | Length of the sliding window. **Shipped value: `120`** |
-| `ConfluxProbeWarmupInterval` | 0–3600 s | 0 → single bucket | Bucket/refresh granularity inside the window: the window is recomputed once per bucket on a timer, so ranking changes even while idle. **0 = one bucket covering the whole window** (no intermediate refresh). A value larger than the interval is treated as the whole window. If the interval is not a multiple of the bucket length, the effective window is rounded down to whole buckets so it never exceeds `ConfluxProbeInterval`. **Shipped value: `2`** |
+| `ConfluxProbeInterval` | 0–3600 s | 0 → **30** | Length of the sliding window. **Shipped value: `180`** |
+| `ConfluxProbeWarmupInterval` | 0–3600 s | 0 → single bucket | Bucket/refresh granularity inside the window: the window is recomputed once per bucket on a timer, so ranking changes even while idle. **0 = one bucket covering the whole window** (no intermediate refresh). A value larger than the interval is treated as the whole window. If the interval is not a multiple of the bucket length, the effective window is rounded down to whole buckets so it never exceeds `ConfluxProbeInterval`. **Shipped value: `5`** |
 | `ConfluxProbeMinBytes` | 0-100000000 | 0 → **32768** | Minimum payload bytes in the window before a set's estimate is used; **below this the set counts as 0 B/s**. **Shipped value: `8192`** |
 | `ConfluxProbeLog` | 0–3 | 0 | Diagnostics for the `confluxmthr` domain: `0` off, `1` log the mechanism (candidate tables only when they change), `2` log *only* those lines (all other tor log lines suppressed, errors kept), `3` quiet — a summary line per minute. Lines can be routed with e.g. `Log [confluxmthr]notice file conflux-probe.log`. **Shipped value: `0`** |
 | `ConfluxRttProbeInterval` | 0–3600 s | 0 (off) | Active RTT probe interval for every linked client conflux leg. Each leg gets enough zero-length DATA probe cells (stream id 0) to force a circuit-level SENDME and refresh its RTT even when idle. **Shipped value: `5`** |
@@ -64,9 +64,9 @@ Bucket geometry: `tick = warmup` if `0 < warmup ≤ interval`, else `tick = inte
 | Parameter | Range | Default | Meaning |
 |---|---|---|---|
 | `CircuitCellQueueHigh` | 0–1000 cells | 0 (consensus) | Circuit cell-queue high watermark. **Shipped: `1000`** |
-| `CircuitCellQueueLow` | 0–1000 cells | 0 (consensus) | Circuit cell-queue low watermark; must be below `CircuitCellQueueHigh` when both are set. **Shipped: `64`** |
+| `CircuitCellQueueLow` | 0–1000 cells | 0 (consensus) | Circuit cell-queue low watermark; must be below `CircuitCellQueueHigh` when both are set. **Shipped: `256`** |
 | `OrConnHighWater` | ≥ 0 bytes | 0 (consensus) | OR-connection outbuf high watermark. **Shipped: `262144`** |
-| `OrConnLowWater` | ≥ 0 bytes | 0 (consensus) | OR-connection outbuf low watermark; must be below `OrConnHighWater` when both are set. **Shipped: `32768`** |
+| `OrConnLowWater` | ≥ 0 bytes | 0 (consensus) | OR-connection outbuf low watermark; must be below `OrConnHighWater` when both are set. **Shipped: `65536`** |
 | `MaxPendingTasksPerCPU` | ≥ 0 | 0 (consensus) | Max CPU-worker crypto tasks queued per CPU. **Shipped: `128`** |
 
 ### Congestion control — congestion window
@@ -107,7 +107,7 @@ Bucket geometry: `tick = warmup` if `0 < warmup ≤ interval`, else `tick = inte
 | `CongestionControlVegasBetaExit` | 0–1000 | 0 (consensus) | Vegas β. **Shipped: `300`** |
 | `CongestionControlVegasGammaExit` | 0–1000 | 0 (consensus) | Vegas γ (slow start). **Shipped: `230`** |
 | `CongestionControlVegasDeltaExit` | 0–65535 | 0 (consensus) | Vegas δ. **Shipped: `380`** |
-| `CongestionControlVegasSsCapExit` | 0–1000000 | 0 (consensus) | Slow-start cap on exit circuits |
+| `CongestionControlVegasSsCapExit` | 0–1000000 | 0 (consensus) | Slow-start cap on exit circuits. **Shipped: `1200`** |
 | `CongestionControlVegasSsMax` | 0–1000000 | 0 (consensus) | Max slow-start window. **Shipped: `8192`** |
 | `CongestionControlVegasCwndFullMinPct` | 0–100 % | 0 (consensus) | Minimum "cwnd full" percent. **Shipped: `20`** |
 | `CongestionControlVegasCwndFullGap` | 0–1000 | 0 (consensus) | Gap tolerated before "cwnd full". **Shipped: `8`** |
@@ -133,13 +133,14 @@ Both `torrc-windows` and `torrc-android` ship the same DeltaTor values (only `So
 ```
 ConfluxNumSets 32                    ConfluxNumLinkedSets 32
 ConfluxNumLegs 4                     ConfluxSetSelection 4
-ConfluxProbeInterval 120             ConfluxProbeWarmupInterval 2
+ConfluxProbeInterval 180             ConfluxProbeWarmupInterval 5
 ConfluxProbeMinBytes 8192            ConfluxProbeLog 0
-ConfluxRttProbeInterval 5            ConfluxDrainPct 100
-ConfluxLowExitThreshold 1            ConfluxMaxUnlinkedLegRetry 5
+ConfluxMaxOooqBytes 33554432         ConfluxRttProbeInterval 5
+ConfluxDrainPct 100                  ConfluxLowExitThreshold 1
+ConfluxMaxUnlinkedLegRetry 5
 
-CircuitCellQueueHigh 1000            CircuitCellQueueLow 64
-OrConnHighWater 262144               OrConnLowWater 32768
+CircuitCellQueueHigh 1000            CircuitCellQueueLow 256
+OrConnHighWater 262144               OrConnLowWater 65536
 MaxPendingTasksPerCPU 128            DirConsensusDiffMaxAge 168
 
 CongestionControlCwndInit 300        CongestionControlCwndInc 2
@@ -150,14 +151,14 @@ CongestionControlXoffClient 1000     CongestionControlXonChangePct 15
 
 CongestionControlVegasAlphaExit 230  CongestionControlVegasBetaExit 300
 CongestionControlVegasGammaExit 230  CongestionControlVegasDeltaExit 380
-CongestionControlVegasSsMax 8192     CongestionControlVegasCwndFullMinPct 20
-CongestionControlVegasCwndFullGap 8
+CongestionControlVegasSsCapExit 1200 CongestionControlVegasSsMax 8192
+CongestionControlVegasCwndFullMinPct 20 CongestionControlVegasCwndFullGap 8
 
 HsDirSpreadFetch 6                   HsIntroNumExtra 2
 GuardMaxSampleSize 1200              GuardMinFilteredSampleSize 30
 ```
 
-In short: 32 sets × 4 legs, mode **4** (measured bidirectional payload throughput with adaptive exploration: 50% while unmeasured, 15% once measured), a **120-second** sliding window refreshed every **2 seconds**, sets below **8 KiB** of payload traffic counting as 0 B/s, plus buffer/congestion/Vegas tuning biased for throughput on high-latency links.
+In short: 32 sets × 4 legs, mode **4** (measured bidirectional payload throughput with adaptive exploration: 50% while unmeasured, 15% once measured), a **180-second** sliding window refreshed every **5 seconds**, sets below **8 KiB** of payload traffic counting as 0 B/s, active RTT probing every **5 seconds**, plus buffer/congestion/Vegas tuning biased for throughput on high-latency links.
 
 ---
 
