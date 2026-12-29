@@ -1,0 +1,658 @@
+diff --git a/doc/DELTATOR-CHANGES.md b/doc/DELTATOR-CHANGES.md
+index 690c77a..2c22717 100644
+--- a/doc/DELTATOR-CHANGES.md
++++ b/doc/DELTATOR-CHANGES.md
+@@ -21,6 +21,7 @@ All options are validated in `src/app/config/config.c` and documented in
+ | `ConfluxProbeMinBytes` | >= 0 bytes | Minimum payload bytes sent + received in the window before a set's throughput estimate is used; below it the set counts as 0 B/s (mode 4 still explores it) (0 = 32768) |
+ | `ConfluxProbeWarmupInterval` | 0-3600 s | Refresh interval of the sliding window for `ConfluxSetSelection 4`, `5` and `6`: the last `ConfluxProbeInterval` seconds are split into buckets of this length and the window is recomputed once per bucket on a timer aligned to bucket boundaries, so ranking changes even while idle (0 = one bucket covering the whole window). If the interval is not a multiple of the bucket length, the effective window is rounded down to whole buckets. |
+ | `ConfluxProbeLog` | 0-3 | Diagnostics for the measured-throughput selection (4, 5 and 6): 0 = off, 1 = log the mechanism (unchanged candidate tables are collapsed to one line), 2 = log only the mechanism (suppress tor's other log lines; errors kept), 3 = quiet: only a summary line per minute |
++| `ConfluxRttProbeInterval` | 0-3600 s | Active RTT probing interval for every linked client conflux leg. While > 0, every this many seconds each stale leg receives enough zero-length DATA probe cells (stream id 0) to force a circuit-level SENDME and refresh its RTT even when idle. 0 disables active probing. |
+ | `ConfluxDrainPct` | 0-255 | Leg drain percent before a leg switch is allowed; 100 lets a leg be swapped as soon as its in-flight data drains |
+ | `ConfluxLowExitThreshold` | 0-100 % | Exit-support ratio below which only one prebuilt set is built; 1 keeps the full ConfluxNumSets pool |
+ | `ConfluxMaxOooqBytes` | >= 0 bytes | Max bytes buffered per conflux out-of-order queue before the set is closed (0 = consensus default) |
+@@ -99,6 +100,27 @@ the same nonce when its last leg was closed deliberately. The conflux
+ object ownership handoff to/from the unlinked pool is preserved to avoid
+ double-free (see comments at the site).
+ 
++## Active RTT probing
++
++Normally a conflux leg's `circ_rtts_usec` is recorded once at link time
++and afterwards only updated when congestion control receives a circuit-level
++SENDME, which requires the client to send at least `sendme_inc` (about 31)
++DATA cells on that leg. An idle or download-only leg therefore never gets a
++fresh RTT.
++
++`ConfluxRttProbeInterval` (seconds, 0 = off) enables an active prober. Every
++interval, `conflux_rtt_probe_leg()` in `conflux.c` walks every linked client
++leg and sends enough zero-length `RELAY_COMMAND_DATA`
++cells with `stream_id = 0` to reach the next `sendme_inc` boundary, switching
++legs with the normal `CONFLUX_SWITCH` sequence-number machinery. The stock
++Tor exit processes `sendme_circuit_data_received()` and
++`sendme_circuit_consider_sending()` for DATA before dropping a zero-stream
++cell, so it returns a circuit-level SENDME; congestion control timestamps
++that round trip and calls `conflux_update_rtt()`, refreshing
++`leg->circ_rtts_usec` for `CONFLUX QUERY`, RTT filters and conflux
++scheduling even on idle legs. Probe cells respect the congestion window and
++wait for the previous probe's SENDME (or a timeout) before retrying.
++
+ ## TLS / DPI-bypass extensions
+ 
+ All of these apply to client TLS connections only (server behaviour is
+diff --git a/doc/man/tor.1.txt b/doc/man/tor.1.txt
+index c1f7a68..3dbd3e1 100644
+--- a/doc/man/tor.1.txt
++++ b/doc/man/tor.1.txt
+@@ -489,6 +489,15 @@ forward slash (/) in the configuration file and on the command line.
+     "Log [confluxmthr]notice file conflux-probe.log". Valid range: 0-3.
+     (Default: 0)
+ 
++[[ConfluxRttProbeInterval]] **ConfluxRttProbeInterval** __NUM__::
++    DeltaTor extension: active RTT probing interval, in seconds, for every
++    linked client conflux leg. While greater than 0, each stale leg is sent
++    enough zero-length DATA probe cells (stream id 0) to make the exit return
++    a circuit-level SENDME, refreshing the leg's RTT even when that leg has no
++    stream traffic of its own. The probe preserves conflux sequence numbers
++    and respects the congestion window. 0 disables active probing. Valid
++    range: 0-3600. (Default: 0)
++
+ [[ConfluxDrainPct]] **ConfluxDrainPct** __NUM__::
+     DeltaTor extension: override the consensus cfx_drain_pct, the percent of a
+     leg's in-flight data that must drain before a switch to another leg is
+diff --git a/src/app/config/config.c b/src/app/config/config.c
+index a5b8f07..0717916 100644
+--- a/src/app/config/config.c
++++ b/src/app/config/config.c
+@@ -395,6 +395,7 @@ static const config_var_t option_vars_[] = {
+   V(ConfluxProbeWarmupInterval,  INT,      "0"),
+   V(ConfluxProbeMinBytes,        INT,      "0"),
+   V(ConfluxProbeLog,             INT,      "0"),
++  V(ConfluxRttProbeInterval,     INT,      "0"),
+   V(ConfluxDrainPct,             INT,      "0"),
+   V(ConfluxLowExitThreshold,     INT,      "0"),
+   V(ConfluxMaxOooqBytes,         INT,      "0"),
+@@ -3731,6 +3732,12 @@ options_validate_cb(const void *old_options_, void *options_, char **msg)
+            "one summary line per minute, everything else suppressed)");
+   }
+ 
++  if (options->ConfluxRttProbeInterval < 0 ||
++      options->ConfluxRttProbeInterval > 3600) {
++    REJECT("ConfluxRttProbeInterval must be between 0 (disabled) and 3600 "
++           "seconds");
++  }
++
+   if (options->ConfluxDrainPct < 0 || options->ConfluxDrainPct > 255) {
+     REJECT("ConfluxDrainPct must be between 0 (consensus default) and 255");
+   }
+diff --git a/src/app/config/or_options_st.h b/src/app/config/or_options_st.h
+index b3c25de..845edfc 100644
+--- a/src/app/config/or_options_st.h
++++ b/src/app/config/or_options_st.h
+@@ -848,6 +848,13 @@ struct or_options_t {
+    * "Log [CONFLUXMTHR]notice ...". */
+   int ConfluxProbeLog;
+ 
++  /** DeltaTor extension: active RTT probing interval in seconds for every
++   * linked client conflux leg. While > 0, every this many seconds the client
++   * sends zero-length DATA probe cells on each leg, forcing a circuit-level
++   * SENDME so leg RTT is refreshed even without real stream traffic on that
++   * leg. 0 (default) disables active probing. */
++  int ConfluxRttProbeInterval;
++
+   /** DeltaTor extension: override the consensus cfx_drain_pct used by the
+    * conflux leg scheduler. This is the percentage of a leg's congestion window
+    * that may still be in flight before conflux is allowed to switch away from
+diff --git a/src/core/or/conflux.c b/src/core/or/conflux.c
+index f59de54..6332f35 100644
+--- a/src/core/or/conflux.c
++++ b/src/core/or/conflux.c
+@@ -650,6 +650,138 @@ conflux_pick_first_leg(conflux_t *cfx)
+   return true;
+ }
+ 
++/** DeltaTor extension: switch a set to a specific leg for an active RTT probe.
++ * Mirrors the switch/sequence checks in conflux_decide_circ_for_send()
++ * without running the scheduler, so probe cells preserve the conflux sequence
++ * numbering. Returns the circuit to send on, or NULL if switching is not
++ * currently safe. */
++static circuit_t *
++conflux_switch_to_leg_for_probe(conflux_t *cfx, conflux_leg_t *target)
++{
++  if (!cfx || !target || !target->circ)
++    return NULL;
++  if (cfx->in_full_teardown || target->circ->marked_for_close)
++    return NULL;
++  if (conflux_get_leg(cfx, target->circ) != target)
++    return NULL;
++
++  if (!cfx->curr_leg) {
++    if (!conflux_pick_first_leg(cfx))
++      return NULL;
++  }
++
++  if (cfx->curr_leg == target)
++    return target->circ;
++
++  if (!conflux_can_switch(cfx))
++    return NULL;
++  if (!circuit_ready_to_send(target->circ))
++    return NULL;
++
++  cfx->cells_until_switch = 0;
++  conflux_validate_stream_lists(cfx);
++
++  cfx->prev_leg = cfx->curr_leg;
++  cfx->curr_leg = target;
++
++  tor_assert(cfx->prev_leg);
++  tor_assert(cfx->curr_leg);
++
++  if (cfx->curr_leg->last_seq_sent > cfx->prev_leg->last_seq_sent) {
++    static ratelim_t rlimit = RATELIM_INIT(60 * 60);
++    log_fn_ratelim(&rlimit, LOG_WARN, LD_BUG,
++                   "RTT probe target conflux leg last_seq_sent=%"PRIu64
++                   " is above previous leg at %" PRIu64 ". Closing set.",
++                   cfx->curr_leg->last_seq_sent,
++                   cfx->prev_leg->last_seq_sent);
++    conflux_mark_all_for_close(cfx->nonce, CIRCUIT_IS_ORIGIN(target->circ),
++                               END_CIRC_REASON_TORPROTOCOL);
++    return NULL;
++  }
++
++  uint64_t relative_seq = cfx->prev_leg->last_seq_sent -
++                          cfx->curr_leg->last_seq_sent;
++
++  if (!conflux_send_switch_command(cfx->curr_leg->circ, relative_seq)) {
++    conflux_mark_all_for_close(cfx->nonce, CIRCUIT_IS_ORIGIN(target->circ),
++                               END_CIRC_REASON_TORPROTOCOL);
++    return NULL;
++  }
++  cfx->curr_leg->last_seq_sent = cfx->prev_leg->last_seq_sent;
++
++  return cfx->curr_leg->circ;
++}
++
++/** DeltaTor extension: actively refresh one leg's RTT. Sends enough
++ * zero-length DATA probe cells on the leg to make congestion control record a
++ * timestamp at the next sendme_inc boundary; when the exit's circuit SENDME
++ * comes back, the normal CC path calls conflux_update_rtt() and refreshes
++ * leg->circ_rtts_usec even when the leg has no stream traffic of its own.
++ * Respects the congestion window and waits for the previous probe's SENDME
++ * (or a timeout) before starting another one. */
++void
++conflux_rtt_probe_leg(conflux_t *cfx, conflux_leg_t *leg, uint64_t now_usec)
++{
++  if (!cfx || !leg || !leg->circ)
++    return;
++  if (cfx->in_full_teardown || leg->circ->marked_for_close)
++    return;
++
++  const congestion_control_t *cc = circuit_ccontrol(leg->circ);
++  if (!cc || !cc->sendme_inc)
++    return;
++
++  const uint64_t interval_usec =
++    (uint64_t)conflux_params_get_rtt_probe_interval() * USEC_PER_SEC;
++  if (interval_usec == 0)
++    return;
++
++  if (leg->rtt_probe_pending) {
++    const uint64_t timeout_usec =
++      MAX(interval_usec * 2, (uint64_t)30 * USEC_PER_SEC);
++    if (now_usec >= leg->rtt_probe_started_usec &&
++        now_usec - leg->rtt_probe_started_usec < timeout_usec) {
++      return;
++    }
++    /* Timeout: allow a fresh probe; any late SENDME will still update RTT. */
++    leg->rtt_probe_pending = false;
++  }
++
++  const uint64_t inflight_mod = cc->inflight % cc->sendme_inc;
++  unsigned int needed = (unsigned int)(cc->sendme_inc - inflight_mod);
++  if (needed == 0)
++    needed = cc->sendme_inc;
++  if (needed > cc->sendme_inc)
++    needed = cc->sendme_inc;
++
++  unsigned int sent = 0;
++  while (sent < needed) {
++    if (cfx->in_full_teardown || leg->circ->marked_for_close)
++      return;
++    if (!circuit_ready_to_send(leg->circ))
++      break;
++
++    circuit_t *send_circ = conflux_switch_to_leg_for_probe(cfx, leg);
++    if (!send_circ)
++      break;
++
++    int ret = relay_send_rtt_probe_data_on_circuit(send_circ);
++    if (ret < 0)
++      return;
++    if (ret == 0) {
++      /* Cell was dropped (circuit closing or no channel). Stop this tick;
++       * the circuit's close path will reap the leg if needed. */
++      break;
++    }
++    sent++;
++  }
++
++  if (sent == needed) {
++    leg->rtt_probe_pending = true;
++    leg->rtt_probe_started_usec = now_usec;
++  }
++}
++
+ /**
+  * Returns the circuit that conflux would send on next, if
+  * conflux_decide_circ_for_send were called. This is used to compute
+@@ -716,6 +848,11 @@ conflux_update_rtt(conflux_t *cfx, circuit_t *circ, uint64_t rtt_usec)
+ 
+   // Update RTT
+   leg->circ_rtts_usec = rtt_usec;
++  /* DeltaTor: remember when the RTT was refreshed and clear any active probe
++   * wait so the prober can schedule the next one normally. */
++  leg->rtt_last_update_usec = monotime_absolute_usec();
++  leg->rtt_probe_pending = false;
++  leg->rtt_probe_started_usec = 0;
+ 
+   // TODO-329-ARTI: For UDP latency targeting, arti could decide to launch
+   // new a test leg to potentially replace this one, if a latency target
+diff --git a/src/core/or/conflux.h b/src/core/or/conflux.h
+index 992c26a..e49747e 100644
+--- a/src/core/or/conflux.h
++++ b/src/core/or/conflux.h
+@@ -49,6 +49,12 @@ void conflux_clear_ooo_q(conflux_t *cfx);
+ size_t conflux_msg_alloc_cost(conflux_msg_t *msg);
+ 
+ void conflux_update_rtt(conflux_t *cfx, circuit_t *circ, uint64_t rtt_usec);
++/** DeltaTor extension: actively refresh one leg's RTT by sending zero-length
++ * DATA probe cells that make the exit return a circuit-level SENDME. Safe to
++ * call once per timer tick; the leg keeps any partially-sent probe state and
++ * respects congestion-window limits. */
++void conflux_rtt_probe_leg(conflux_t *cfx, conflux_leg_t *leg,
++                           uint64_t now_usec);
+ 
+ circuit_t *conflux_decide_circ_for_send(conflux_t *cfx,
+                                         circuit_t *orig_circ,
+diff --git a/src/core/or/conflux_params.c b/src/core/or/conflux_params.c
+index 8603276..5dc6796 100644
+--- a/src/core/or/conflux_params.c
++++ b/src/core/or/conflux_params.c
+@@ -319,6 +319,18 @@ conflux_params_get_probe_log(void)
+   return 0;
+ }
+ 
++/** DeltaTor extension: active RTT probe interval in seconds for all linked
++ * client conflux legs. 0 (default) disables active probing. */
++int
++conflux_params_get_rtt_probe_interval(void)
++{
++  const or_options_t *opts = get_options();
++  if (opts && opts->ConfluxRttProbeInterval > 0) {
++    return opts->ConfluxRttProbeInterval;
++  }
++  return 0;
++}
++
+ /** DeltaTor extension: return the slow-set RTT filter in milliseconds. 0 means
+  * no filter (every acceptable set is a candidate). */
+ int
+diff --git a/src/core/or/conflux_params.h b/src/core/or/conflux_params.h
+index 749ef25..894b112 100644
+--- a/src/core/or/conflux_params.h
++++ b/src/core/or/conflux_params.h
+@@ -49,6 +49,7 @@ int conflux_params_get_probe_interval(void);
+ int conflux_params_get_probe_warmup(void);
+ int conflux_params_get_probe_min_bytes(void);
+ int conflux_params_get_probe_log(void);
++int conflux_params_get_rtt_probe_interval(void);
+ uint8_t conflux_params_get_drain_pct(void);
+ uint8_t conflux_params_get_send_pct(void);
+ uint32_t conflux_params_get_max_oooq(void);
+diff --git a/src/core/or/conflux_pool.c b/src/core/or/conflux_pool.c
+index 9e6ed62..1baca71 100644
+--- a/src/core/or/conflux_pool.c
++++ b/src/core/or/conflux_pool.c
+@@ -49,6 +49,10 @@
+  * conflux set on total shutdown. */
+ static bool shutting_down = false;
+ 
++/** DeltaTor extension: forward declaration so the linked-pool code can make
++ * sure the active RTT probe timer is running. */
++static void conflux_rtt_timer_start(void);
++
+ /** DeltaTor: count payload bytes received by a conflux set.  Called only for
+  * RELAY_COMMAND_DATA cells (not control cells), so the measured throughput
+  * reflects real application traffic. */
+@@ -354,6 +358,8 @@ linked_pool_add(conflux_t *cfx, bool is_client)
+   tor_assert(cfx);
+   if (is_client) {
+     digest256map_set(client_linked_pool, cfx->nonce, cfx);
++    /* DeltaTor: start active RTT probing once the first client set links. */
++    conflux_rtt_timer_start();
+   } else {
+     digest256map_set(server_linked_pool, cfx->nonce, cfx);
+   }
+@@ -555,6 +561,9 @@ cfx_add_leg(conflux_t *cfx, leg_t *leg)
+   }
+   cleg->circ_rtts_usec = leg->rtt_usec;
+   cleg->linked_sent_usec = leg->link_sent_usec;
++  /* DeltaTor: the initial link RTT is fresh; the active RTT prober starts
++   * refreshing it once the configured interval has elapsed. */
++  cleg->rtt_last_update_usec = monotime_absolute_usec();
+ 
+   cfx->params.alg = conflux_choose_algorithm(leg->link->desired_ux);
+ 
+@@ -945,6 +954,7 @@ record_rtt_exit(const circuit_t *circ)
+   uint64_t now = monotime_absolute_usec();
+   tor_assert_nonfatal(now >= leg->linked_sent_usec);
+   leg->circ_rtts_usec = now - leg->linked_sent_usec;
++  leg->rtt_last_update_usec = now;
+ 
+   if (leg->circ_rtts_usec == 0) {
+     log_warn(LD_CIRC, "Clock appears stalled for conflux.");
+@@ -1411,6 +1421,12 @@ conflux_predict_new(time_t now)
+ {
+   (void) now;
+ 
++  /* DeltaTor: if the RTT probe option was enabled/changed at runtime, make
++   * sure the periodic prober is running while we have linked client sets. */
++  if (client_linked_pool && digest256map_size(client_linked_pool) > 0) {
++    conflux_rtt_timer_start();
++  }
++
+   /* If conflux is disabled, or we have insufficient consensus exits,
+    * don't prebuild. */
+   if (!conflux_is_enabled(NULL) ||
+@@ -1760,6 +1776,119 @@ conflux_mthr_now_seconds(void)
+   return (uint64_t)msec / 1000;
+ }
+ 
++/** DeltaTor extension: active RTT probe timer. Every
++ * ConfluxRttProbeInterval seconds it walks all linked client legs and asks
++ * conflux_rtt_probe_leg() to send probe cells on each leg. */
++static tor_timer_t *conflux_rtt_timer = NULL;
++static bool conflux_rtt_timer_armed = false;
++
++/** DeltaTor extension: (re)arm the active RTT probe timer. */
++static void
++conflux_rtt_timer_schedule(void)
++{
++  int interval = conflux_params_get_rtt_probe_interval();
++  struct timeval tv;
++
++  if (!conflux_rtt_timer)
++    return;
++  if (interval <= 0) {
++    timer_disable(conflux_rtt_timer);
++    conflux_rtt_timer_armed = false;
++    return;
++  }
++  tv.tv_sec = interval;
++  tv.tv_usec = 0;
++  timer_schedule(conflux_rtt_timer, &tv);
++  conflux_rtt_timer_armed = true;
++}
++
++/** DeltaTor extension: periodic active RTT refresh of every linked client leg. */
++static void
++conflux_rtt_timer_cb(tor_timer_t *timer, void *arg,
++                     const struct monotime_t *now_mono)
++{
++  (void)timer;
++  (void)arg;
++  (void)now_mono;
++
++  const int interval = conflux_params_get_rtt_probe_interval();
++  const bool have_sets = client_linked_pool &&
++    digest256map_size(client_linked_pool) > 0;
++
++  if (shutting_down || interval <= 0 || !have_sets) {
++    if (conflux_rtt_timer) {
++      timer_disable(conflux_rtt_timer);
++    }
++    conflux_rtt_timer_armed = false;
++    return;
++  }
++
++  const uint64_t now = monotime_absolute_usec();
++
++  /* Snapshot the leg circuits first. Probing can discover a protocol error
++   * and mark a whole set for close, which synchronously removes/frees legs
++   * from the pool's lists; iterating the pools/leg lists directly while that
++   * can happen would invalidate the iterator. The circuit_t objects themselves
++   * are only freed later by the mainloop, so snapshotting and re-looking up
++   * each leg is safe. */
++  smartlist_t *leg_circs = smartlist_new();
++  DIGEST256MAP_FOREACH(client_linked_pool, key, conflux_t *, cfx) {
++    if (!cfx || cfx->in_full_teardown)
++      continue;
++    CONFLUX_FOR_EACH_LEG_BEGIN(cfx, leg) {
++      if (leg->circ) {
++        smartlist_add(leg_circs, leg->circ);
++      }
++    } CONFLUX_FOR_EACH_LEG_END(leg);
++  } DIGEST256MAP_FOREACH_END;
++
++  SMARTLIST_FOREACH_BEGIN(leg_circs, circuit_t *, leg_circ) {
++    if (!leg_circ || leg_circ->marked_for_close || !leg_circ->conflux) {
++      continue;
++    }
++    conflux_t *cfx = leg_circ->conflux;
++    if (cfx->in_full_teardown) {
++      continue;
++    }
++    conflux_leg_t *leg = conflux_get_leg(cfx, leg_circ);
++    if (leg) {
++      conflux_rtt_probe_leg(cfx, leg, now);
++    }
++  } SMARTLIST_FOREACH_END(leg_circ);
++  smartlist_free(leg_circs);
++
++  conflux_rtt_timer_schedule();
++}
++
++/** DeltaTor extension: start the active RTT prober if enabled and not armed. */
++static void
++conflux_rtt_timer_start(void)
++{
++  if (shutting_down)
++    return;
++  if (conflux_params_get_rtt_probe_interval() <= 0)
++    return;
++  if (!conflux_rtt_timer) {
++    conflux_rtt_timer = timer_new(conflux_rtt_timer_cb, NULL);
++    if (!conflux_rtt_timer)
++      return;
++  }
++  if (!conflux_rtt_timer_armed) {
++    conflux_rtt_timer_schedule();
++  }
++}
++
++/** DeltaTor extension: stop and free the active RTT probe timer. */
++static void
++conflux_rtt_timer_stop(void)
++{
++  if (conflux_rtt_timer) {
++    timer_disable(conflux_rtt_timer);
++    timer_free(conflux_rtt_timer);
++  }
++  conflux_rtt_timer_armed = false;
++}
++
+ /** DeltaTor extension: the timer that keeps every measured set's window moving
+  * on its own, so the ring turns over and the ranking is refreshed at
+  * ConfluxProbeWarmupInterval granularity instead of only at the next pick.
+@@ -3337,9 +3466,10 @@ void
+ conflux_notify_shutdown(void)
+ {
+   shutting_down = true;
+-  /* DeltaTor: stop the periodic window refresh before anything it touches can
+-   * go away. */
++  /* DeltaTor: stop the periodic window refresh and active RTT prober before
++   * anything they touch can go away. */
+   conflux_mthr_timer_stop();
++  conflux_rtt_timer_stop();
+ }
+ 
+ #ifdef TOR_UNIT_TESTS
+@@ -3363,6 +3493,7 @@ conflux_pool_free_all(void)
+    * first. (It is already stopped by conflux_notify_shutdown(); this is the
+    * belt-and-braces path for callers that skip that step, e.g. unit tests.) */
+   conflux_mthr_timer_stop();
++  conflux_rtt_timer_stop();
+   /* Clear diagnostics state tied to the pools we are about to free so a later
+    * re-initialization (or a unit test) starts from a clean slate. */
+   memset(&conflux_mthr_stats, 0, sizeof(conflux_mthr_stats));
+diff --git a/src/core/or/conflux_st.h b/src/core/or/conflux_st.h
+index 1b8cc48..f915e02 100644
+--- a/src/core/or/conflux_st.h
++++ b/src/core/or/conflux_st.h
+@@ -78,6 +78,19 @@ struct conflux_leg_t {
+    * that sets circ_rtts_usec when the LINKED_ACK is received. */
+   uint64_t linked_sent_usec;
+ 
++  /** DeltaTor extension: monotonic usec of the last circ_rtts_usec update
++   * (initial link RTT or a congestion-control SENDME RTT sample), for
++   * diagnostics and freshness tracking. */
++  uint64_t rtt_last_update_usec;
++
++  /** DeltaTor extension: true while an active RTT probe has queued a
++   * SENDME-triggering cell and we are waiting for the SENDME to come back. */
++  bool rtt_probe_pending;
++
++  /** DeltaTor extension: monotonic usec when the current active RTT probe
++   * was started, for timeout/retry handling. */
++  uint64_t rtt_probe_started_usec;
++
+   /** Circuit of this leg. */
+   circuit_t *circ;
+ };
+diff --git a/src/core/or/relay.c b/src/core/or/relay.c
+index f6a1da2..edb1b69 100644
+--- a/src/core/or/relay.c
++++ b/src/core/or/relay.c
+@@ -567,38 +567,16 @@ relay_command_to_string(uint8_t command)
+   }
+ }
+ 
+-/** Make a relay cell out of <b>relay_command</b> and <b>payload</b>, and send
+- * it onto the open circuit <b>circ</b>. <b>stream_id</b> is the ID on
+- * <b>circ</b> for the stream that's sending the relay cell, or 0 if it's a
+- * control cell.  <b>cpath_layer</b> is NULL for OR->OP cells, or the
+- * destination hop for OP->OR cells.
+- *
+- * If you can't send the cell, mark the circuit for close and return -1. Else
+- * return 0.
+- */
+-MOCK_IMPL(int,
+-relay_send_command_from_edge_,(streamid_t stream_id, circuit_t *orig_circ,
++/** Send a relay command on exactly <b>circ</b>, without conflux leg selection.
++ * Returns 1 if the cell was queued, 0 if it was dropped, -1 on error. */
++static int
++relay_send_command_on_circuit_(streamid_t stream_id, circuit_t *circ,
+                                uint8_t relay_command, const char *payload,
+                                size_t payload_len, crypt_path_t *cpath_layer,
+-                               const char *filename, int lineno))
++                               const char *filename, int lineno)
+ {
+   cell_t cell;
+   cell_direction_t cell_direction;
+-  circuit_t *circ = orig_circ;
+-
+-  /* If conflux is enabled, decide which leg to send on, and use that */
+-  if (orig_circ->conflux && conflux_should_multiplex(relay_command)) {
+-    circ = conflux_decide_circ_for_send(orig_circ->conflux, orig_circ,
+-                                        relay_command);
+-    if (!circ) {
+-      /* Something is wrong with the conflux set. We are done. */
+-      return -1;
+-    }
+-    /* Conflux circuits always send multiplexed relay commands to
+-     * to the last hop. (Non-multiplexed commands go on their
+-     * original circuit and hop). */
+-    cpath_layer = conflux_get_destination_hop(circ);
+-  }
+ 
+   /* This is possible because we have protocol error paths when deciding the
+    * next circuit to send which can close the whole set. Bail out early. */
+@@ -756,7 +734,61 @@ relay_send_command_from_edge_,(streamid_t stream_id, circuit_t *orig_circ,
+     }
+   }
+ 
+-  return 0;
++  return 1;
++}
++
++/** Make a relay cell out of <b>relay_command</b> and <b>payload</b>, and send
++ * it onto the open circuit <b>circ</b>. <b>stream_id</b> is the ID on
++ * <b>circ</b> for the stream that's sending the relay cell, or 0 if it's a
++ * control cell.  <b>cpath_layer</b> is NULL for OR->OP cells, or the
++ * destination hop for OP->OR cells.
++ *
++ * If you can't send the cell, mark the circuit for close and return -1. Else
++ * return 0.
++ */
++MOCK_IMPL(int,
++relay_send_command_from_edge_,(streamid_t stream_id, circuit_t *orig_circ,
++                               uint8_t relay_command, const char *payload,
++                               size_t payload_len, crypt_path_t *cpath_layer,
++                               const char *filename, int lineno))
++{
++  circuit_t *circ = orig_circ;
++
++  /* If conflux is enabled, decide which leg to send on, and use that */
++  if (orig_circ->conflux && conflux_should_multiplex(relay_command)) {
++    circ = conflux_decide_circ_for_send(orig_circ->conflux, orig_circ,
++                                        relay_command);
++    if (!circ) {
++      /* Something is wrong with the conflux set. We are done. */
++      return -1;
++    }
++    /* Conflux circuits always send multiplexed relay commands to
++     * to the last hop. (Non-multiplexed commands go on their
++     * original circuit and hop). */
++    cpath_layer = conflux_get_destination_hop(circ);
++  }
++
++  int ret = relay_send_command_on_circuit_(stream_id, circ, relay_command,
++                                           payload, payload_len, cpath_layer,
++                                           filename, lineno);
++  return ret < 0 ? -1 : 0;
++}
++
++/** DeltaTor extension: send a zero-length DATA cell with stream_id 0 on the
++ * given already-selected conflux origin leg, bypassing conflux leg selection.
++ * Stock Tor exits send a circuit-level SENDME for DATA before dropping a
++ * zero-stream cell, which lets congestion control timestamp the round trip
++ * without touching any stream's flow-control state. */
++int
++relay_send_rtt_probe_data_on_circuit(circuit_t *circ)
++{
++  if (!circ || !CIRCUIT_IS_ORIGIN(circ)) {
++    return -1;
++  }
++  crypt_path_t *cpath_layer = conflux_get_destination_hop(circ);
++  return relay_send_command_on_circuit_(0, circ, RELAY_COMMAND_DATA,
++                                        NULL, 0, cpath_layer,
++                                        "conflux_rtt_probe", 0);
+ }
+ 
+ /** Make a relay cell out of <b>relay_command</b> and <b>payload</b>, and
+diff --git a/src/core/or/relay.h b/src/core/or/relay.h
+index 8b549ab..604659d 100644
+--- a/src/core/or/relay.h
++++ b/src/core/or/relay.h
+@@ -46,6 +46,12 @@ relay_send_command_from_edge_,(streamid_t stream_id, circuit_t *circ,
+   relay_send_command_from_edge_((stream_id), (circ), (relay_command),   \
+                                 (payload), (payload_len), (cpath_layer), \
+                                 __FILE__, __LINE__)
++/** DeltaTor extension: send a zero-length DATA cell with stream_id 0 on a
++ * specific already-linked conflux leg circuit, bypassing conflux leg
++ * selection (the caller has already switched/validated the leg). Returns 1 if
++ * the cell was queued, 0 if it was dropped, -1 on error. Used by the active
++ * RTT prober to elicit a circuit-level SENDME with RTT timestamping. */
++int relay_send_rtt_probe_data_on_circuit(circuit_t *circ);
+ int connection_edge_send_command(edge_connection_t *fromconn,
+                                  uint8_t relay_command, const char *payload,
+                                  size_t payload_len);

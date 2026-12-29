@@ -2,7 +2,7 @@
 
 A patched build of **tor 0.4.9.16** with the DeltaTor conflux extensions: measured-throughput set selection, sliding-window probing, and speed tuning options that are all settable from `torrc`.
 
-This repository is **patches-only**. The pristine tor source lives in `tor-src/`, and CI applies the 51 patches in `patches/` on top of it before building:
+This repository is **patches-only**. The pristine tor source lives in `tor-src/`, and CI applies the 52 patches in `patches/` on top of it before building:
 
 - **Windows build** (`windows-build.yml`) — MSYS2/UCRT64
 - **Android build** (`android-build.yml`) — NDK cross-build
@@ -55,6 +55,7 @@ Throughput is measured as **payload bytes sent + received in a sliding window**:
 | `ConfluxProbeWarmupInterval` | 0–3600 s | 0 → single bucket | Bucket/refresh granularity inside the window: the window is recomputed once per bucket on a timer, so ranking changes even while idle. **0 = one bucket covering the whole window** (no intermediate refresh). A value larger than the interval is treated as the whole window. If the interval is not a multiple of the bucket length, the effective window is rounded down to whole buckets so it never exceeds `ConfluxProbeInterval`. **Shipped value: `2`** |
 | `ConfluxProbeMinBytes` | 0-100000000 | 0 → **32768** | Minimum payload bytes in the window before a set's estimate is used; **below this the set counts as 0 B/s**. **Shipped value: `8192`** |
 | `ConfluxProbeLog` | 0–3 | 0 | Diagnostics for the `confluxmthr` domain: `0` off, `1` log the mechanism (candidate tables only when they change), `2` log *only* those lines (all other tor log lines suppressed, errors kept), `3` quiet — a summary line per minute. Lines can be routed with e.g. `Log [confluxmthr]notice file conflux-probe.log`. **Shipped value: `0`** |
+| `ConfluxRttProbeInterval` | 0–3600 s | 0 (off) | Active RTT probe interval for every linked client conflux leg. Each leg gets enough zero-length DATA probe cells (stream id 0) to force a circuit-level SENDME and refresh its RTT even when idle. **Shipped value: `5`** |
 
 Bucket geometry: `tick = warmup` if `0 < warmup ≤ interval`, else `tick = interval` (so `warmup = 0` ⇒ a single bucket); the slot count is `interval / tick` (rounded down), so the ring's actual span never exceeds `ConfluxProbeInterval`. The ring is capped at 1024 buckets — beyond that the buckets are widened instead of allocating more memory.
 
@@ -134,8 +135,8 @@ ConfluxNumSets 32                    ConfluxNumLinkedSets 32
 ConfluxNumLegs 4                     ConfluxSetSelection 4
 ConfluxProbeInterval 120             ConfluxProbeWarmupInterval 2
 ConfluxProbeMinBytes 8192            ConfluxProbeLog 0
-ConfluxDrainPct 100                  ConfluxLowExitThreshold 1
-ConfluxMaxUnlinkedLegRetry 5
+ConfluxRttProbeInterval 5            ConfluxDrainPct 100
+ConfluxLowExitThreshold 1            ConfluxMaxUnlinkedLegRetry 5
 
 CircuitCellQueueHigh 1000            CircuitCellQueueLow 64
 OrConnHighWater 262144               OrConnLowWater 32768
@@ -165,6 +166,7 @@ In short: 32 sets × 4 legs, mode **4** (measured bidirectional payload throughp
 - **`CONFLUX` control command** — `CONFLUX QUERY` (per-leg state, RTT, streams, bytes), `CONFLUX ADD <set-id>` (launch a replacement leg), `CONFLUX SET <n>` (override legs-per-set at runtime).
 - **Keep-alive spread** — SOCKS5 usernames equal to `deltator-keepalive` bypass the RTT filters and go to the set with the fewest cumulative streams, keeping every set exercised.
 - **Per-set accounting** — `total_streams`, `bytes_sent`, `bytes_recv` on each conflux object.
+- **Active RTT probing** — `ConfluxRttProbeInterval` periodically sends zero-length DATA probe cells on every linked client conflux leg so stock exits return a circuit-level SENDME and refresh `leg->circ_rtts_usec` even on idle legs (see `CONFLUX QUERY`).
 - **Launch-budget refund** and **set rebuild after sole-leg close** — deliberate leg closes refund their launch slot and surviving sets relaunch/rebuild, so a long-lived client never exhausts its leg budget.
 - **TLS ClientHello fragmentation** — client TLS handshakes split the ClientHello into several small TLS records (with TCP_NODELAY) so DPI cannot parse the whole handshake/SNI in one record; always on, no torrc option.
 - **ClientHello SNI pool** — client TLS handshakes use a random SNI from a built-in pool of common whitelisted domains instead of a random `www.<random>.com` host; always on, no torrc option.
@@ -181,4 +183,4 @@ CI does the building; locally you can reproduce it by applying the patches to `t
 for p in patches/*.patch; do git apply --whitespace=nowarn "$p"; done
 ```
 
-The patches apply cleanly to pristine tor 0.4.9.16 (verified for all 51).
+The patches apply cleanly to pristine tor 0.4.9.16 (verified for all 52).

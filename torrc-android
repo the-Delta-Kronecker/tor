@@ -83,6 +83,9 @@ ConfluxProbeMinBytes 8192
 # file, use a target such as:
 #   Log [confluxmthr]notice file conflux-probe.log
 ConfluxProbeLog 0
+# Actively probe every linked client conflux leg's RTT every N seconds, even
+# when the leg has no stream traffic. 0 disables active probing.
+ConfluxRttProbeInterval 5
 # RTT filters apply to modes 0-3 (keep-alive streams bypass them); modes
 # 4/5/6 ignore them so every set keeps being measured.
 # ConfluxSetRttPct 25
