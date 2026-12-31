@@ -2,7 +2,7 @@
 
 A patched build of **tor 0.4.9.16** with the DeltaTor conflux extensions: measured-throughput set selection, sliding-window probing, and speed tuning options that are all settable from `torrc`.
 
-This repository is **patches-only**. The pristine tor source lives in `tor-src/`, and CI applies the 52 patches in `patches/` on top of it before building:
+This repository is **patches-only**. The pristine tor source lives in `tor-src/`, and CI applies the 53 patches in `patches/` on top of it before building:
 
 - **Windows build** (`windows-build.yml`) — MSYS2/UCRT64
 - **Android build** (`android-build.yml`) — NDK cross-build
@@ -29,7 +29,9 @@ Every parameter below is validated in `src/app/config/config.c`. Unless stated o
 | `ConfluxLowExitThreshold` | 0–100 % | 0 (consensus) | Exit-support ratio below which only one prebuilt set is built; `1` keeps the full pool |
 | `ConfluxMaxOooqBytes` | ≥ 0 bytes | 0 (consensus) | Max bytes buffered per conflux out-of-order queue before the set is closed. **Shipped: `33554432` (32 MiB)** |
 | `ConfluxMaxUnlinkedLegRetry` | 0–255 | 0 (consensus) | Max retries for an unlinked leg before the set gives up |
-| `ConfluxMaxLegsSet` | 0 or 3–255 | 0 (consensus) | Max legs a set may link with; `ConfluxNumLegs` is clamped to it |
+| `ConfluxMaxLegsSet` | 0 or 3-255 | 0 (consensus) | Max legs a set may link with; `ConfluxNumLegs` is clamped to it |
+| `ConfluxExitFile` | path | unset | File of 40-hex exit fingerprints (one per line, `#` comments allowed) used for new conflux sets; reloaded when mtime/size changes |
+| `ConfluxExitFileStrict` | 0 or 1 | 0 | 1 = do not launch a new conflux set when no listed exit is usable; 0 = fall back to normal exit selection |
 
 **`ConfluxSetSelection` modes:**
 

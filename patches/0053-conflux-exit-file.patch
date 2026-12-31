@@ -1,0 +1,597 @@
+diff --git a/doc/DELTATOR-CHANGES.md b/doc/DELTATOR-CHANGES.md
+index 2c22717..163a209 100644
+--- a/doc/DELTATOR-CHANGES.md
++++ b/doc/DELTATOR-CHANGES.md
+@@ -22,6 +22,8 @@ All options are validated in `src/app/config/config.c` and documented in
+ | `ConfluxProbeWarmupInterval` | 0-3600 s | Refresh interval of the sliding window for `ConfluxSetSelection 4`, `5` and `6`: the last `ConfluxProbeInterval` seconds are split into buckets of this length and the window is recomputed once per bucket on a timer aligned to bucket boundaries, so ranking changes even while idle (0 = one bucket covering the whole window). If the interval is not a multiple of the bucket length, the effective window is rounded down to whole buckets. |
+ | `ConfluxProbeLog` | 0-3 | Diagnostics for the measured-throughput selection (4, 5 and 6): 0 = off, 1 = log the mechanism (unchanged candidate tables are collapsed to one line), 2 = log only the mechanism (suppress tor's other log lines; errors kept), 3 = quiet: only a summary line per minute |
+ | `ConfluxRttProbeInterval` | 0-3600 s | Active RTT probing interval for every linked client conflux leg. While > 0, every this many seconds each stale leg receives enough zero-length DATA probe cells (stream id 0) to force a circuit-level SENDME and refresh its RTT even when idle. 0 disables active probing. |
++| `ConfluxExitFile` | path | File of 40-hex exit fingerprints, one per line (comments with `#` and blank lines ignored). Every new client conflux set picks its exit from this list; all legs of a set share it. The file is reloaded automatically when its mtime or size changes. |
++| `ConfluxExitFileStrict` | 0-1 | When 1, a new conflux set is not launched unless a usable exit from `ConfluxExitFile` can be selected. When 0 (default), Tor falls back to its normal exit selection if none is usable. |
+ | `ConfluxDrainPct` | 0-255 | Leg drain percent before a leg switch is allowed; 100 lets a leg be swapped as soon as its in-flight data drains |
+ | `ConfluxLowExitThreshold` | 0-100 % | Exit-support ratio below which only one prebuilt set is built; 1 keeps the full ConfluxNumSets pool |
+ | `ConfluxMaxOooqBytes` | >= 0 bytes | Max bytes buffered per conflux out-of-order queue before the set is closed (0 = consensus default) |
+@@ -121,6 +123,32 @@ that round trip and calls `conflux_update_rtt()`, refreshing
+ scheduling even on idle legs. Probe cells respect the congestion window and
+ wait for the previous probe's SENDME (or a timeout) before retrying.
+ 
++## ConfluxExitFile: per-set fast exit selection
++
++`ConfluxExitFile <path>` lets the client restrict new conflux sets to a list of
++exit fingerprints without setting global `ExitNodes` (which would also affect
++non-conflux circuits and conflict with measured set selection). The file is
++parsed once and reloaded automatically when its mtime or size changes; each
++line is a 40-character hex fingerprint, with `#` comments and blank lines
++ignored. Invalid, duplicate and over-long lines are skipped and counted in a
++single log line.
++
++`conflux_exit_file_choose_exit()` in `conflux_pool.c` selects the exit for a
++new set. It round-robins through the cached fingerprints, prefers exits that
++are not already used by another client linked/unlinked conflux set, and only
++returns a node that is running, valid, an exit, not a BadExit, supports
++conflux, has a usable descriptor and is not excluded by
++`ExcludeNodes`/`ExcludeExitNodes`. All legs of the same set continue to share
++the first leg's exit through the existing `get_exit_for_nonce()` path, so
++per-set exit consistency is preserved. Reloading the file never changes the
++exit of an already built set.
++
++If no listed exit is usable, `ConfluxExitFileStrict 1` makes
++`conflux_launch_leg()` fail before creating an unlinked set (with a rate-limited
++warning); the default `ConfluxExitFileStrict 0` leaves the exit unset so Tor's
++normal exit selection is used. An unset/empty/`0` `ConfluxExitFile` disables
++the feature and clears the cached list.
++
+ ## TLS / DPI-bypass extensions
+ 
+ All of these apply to client TLS connections only (server behaviour is
+diff --git a/doc/man/tor.1.txt b/doc/man/tor.1.txt
+index 3dbd3e1..bbc9c7e 100644
+--- a/doc/man/tor.1.txt
++++ b/doc/man/tor.1.txt
+@@ -498,6 +498,23 @@ forward slash (/) in the configuration file and on the command line.
+     and respects the congestion window. 0 disables active probing. Valid
+     range: 0-3600. (Default: 0)
+ 
++[[ConfluxExitFile]] **ConfluxExitFile** __PATH__::
++    DeltaTor extension: path to a file of exit fingerprints, one 40-character
++    hexadecimal fingerprint per line. Blank lines and comments beginning with
++    `#` are ignored. Every new client conflux set chooses its exit from this
++    list, with all legs of a set sharing the same exit. Fingerprints are
++    checked against the current consensus and `ExcludeNodes`/`ExcludeExitNodes`;
++    the list prefers exits not already used by another client conflux set and
++    uses round-robin selection otherwise. The file is reloaded automatically
++    when its modification time or size changes. Empty, `0` or unset disables
++    the feature. (Default: unset)
++
++[[ConfluxExitFileStrict]] **ConfluxExitFileStrict** __0|1__::
++    DeltaTor extension: when set to 1, do not launch a new conflux set unless
++    a usable exit from `ConfluxExitFile` can be selected. When 0 (default),
++    fall back to Tor's normal exit selection if no listed exit is usable.
++    (Default: 0)
++
+ [[ConfluxDrainPct]] **ConfluxDrainPct** __NUM__::
+     DeltaTor extension: override the consensus cfx_drain_pct, the percent of a
+     leg's in-flight data that must drain before a switch to another leg is
+diff --git a/src/app/config/config.c b/src/app/config/config.c
+index 0717916..71a2bda 100644
+--- a/src/app/config/config.c
++++ b/src/app/config/config.c
+@@ -396,6 +396,8 @@ static const config_var_t option_vars_[] = {
+   V(ConfluxProbeMinBytes,        INT,      "0"),
+   V(ConfluxProbeLog,             INT,      "0"),
+   V(ConfluxRttProbeInterval,     INT,      "0"),
++  V(ConfluxExitFile,             FILENAME, NULL),
++  V(ConfluxExitFileStrict,       BOOL,     "0"),
+   V(ConfluxDrainPct,             INT,      "0"),
+   V(ConfluxLowExitThreshold,     INT,      "0"),
+   V(ConfluxMaxOooqBytes,         INT,      "0"),
+diff --git a/src/app/config/or_options_st.h b/src/app/config/or_options_st.h
+index 845edfc..8b97950 100644
+--- a/src/app/config/or_options_st.h
++++ b/src/app/config/or_options_st.h
+@@ -855,6 +855,18 @@ struct or_options_t {
+    * leg. 0 (default) disables active probing. */
+   int ConfluxRttProbeInterval;
+ 
++  /** DeltaTor extension: path to a file containing one 40-character hex exit
++   * fingerprint per line. When set, every new client conflux set picks its
++   * exit from this list instead of the normal exit selection; all legs of the
++   * set share that exit. Comments start with '#' and blank lines are ignored.
++   * The file is re-read automatically when its mtime or size changes. */
++  char *ConfluxExitFile;
++
++  /** DeltaTor extension: when 1, a new conflux set is not launched unless a
++   * usable exit from ConfluxExitFile can be selected. When 0 (default), Tor
++   * falls back to its normal exit selection if no listed exit is usable. */
++  int ConfluxExitFileStrict;
++
+   /** DeltaTor extension: override the consensus cfx_drain_pct used by the
+    * conflux leg scheduler. This is the percentage of a leg's congestion window
+    * that may still be in flight before conflux is allowed to switch away from
+diff --git a/src/core/or/conflux_params.c b/src/core/or/conflux_params.c
+index 5dc6796..897be24 100644
+--- a/src/core/or/conflux_params.c
++++ b/src/core/or/conflux_params.c
+@@ -331,6 +331,28 @@ conflux_params_get_rtt_probe_interval(void)
+   return 0;
+ }
+ 
++/** DeltaTor extension: path to the fast-exit fingerprint file used for new
++ * conflux sets, or NULL when the feature is disabled. */
++const char *
++conflux_params_get_exit_file(void)
++{
++  const or_options_t *opts = get_options();
++  if (opts && opts->ConfluxExitFile && opts->ConfluxExitFile[0] &&
++      strcmp(opts->ConfluxExitFile, "0") != 0) {
++    return opts->ConfluxExitFile;
++  }
++  return NULL;
++}
++
++/** DeltaTor extension: whether new conflux sets must use an exit from
++ * ConfluxExitFile (true) or may fall back to normal exit selection (false). */
++bool
++conflux_params_get_exit_file_strict(void)
++{
++  const or_options_t *opts = get_options();
++  return opts && opts->ConfluxExitFileStrict;
++}
++
+ /** DeltaTor extension: return the slow-set RTT filter in milliseconds. 0 means
+  * no filter (every acceptable set is a candidate). */
+ int
+diff --git a/src/core/or/conflux_params.h b/src/core/or/conflux_params.h
+index 894b112..3c088a5 100644
+--- a/src/core/or/conflux_params.h
++++ b/src/core/or/conflux_params.h
+@@ -50,6 +50,8 @@ int conflux_params_get_probe_warmup(void);
+ int conflux_params_get_probe_min_bytes(void);
+ int conflux_params_get_probe_log(void);
+ int conflux_params_get_rtt_probe_interval(void);
++const char *conflux_params_get_exit_file(void);
++bool conflux_params_get_exit_file_strict(void);
+ uint8_t conflux_params_get_drain_pct(void);
+ uint8_t conflux_params_get_send_pct(void);
+ uint32_t conflux_params_get_max_oooq(void);
+diff --git a/src/core/or/conflux_pool.c b/src/core/or/conflux_pool.c
+index 1baca71..f70315d 100644
+--- a/src/core/or/conflux_pool.c
++++ b/src/core/or/conflux_pool.c
+@@ -11,6 +11,8 @@
+ 
+ #include "core/or/or.h"
+ 
++#include <sys/stat.h>
++
+ #include "app/config/config.h"
+ 
+ #include "core/or/circuitbuild.h"
+@@ -18,6 +20,7 @@
+ #include "core/or/circuitstats.h"
+ #include "core/or/circuituse.h"
+ #include "core/or/congestion_control_st.h"
++#include "core/or/extendinfo.h"
+ #include "core/or/conflux.h"
+ #include "core/or/conflux_cell.h"
+ #include "trunnel/conflux.h"
+@@ -37,12 +40,17 @@
+ #include "core/or/conflux_st.h"
+ 
+ #include "feature/nodelist/nodelist.h"
++#include "feature/nodelist/node_select.h"
++#include "feature/nodelist/routerlist.h"
++#include "feature/nodelist/routerset.h"
++#include "feature/nodelist/describe.h"
+ #include "feature/client/bridges.h"
+ #include "app/config/config.h"
+ 
+ #include "lib/crypt_ops/crypto_rand.h"
+ #include "lib/crypt_ops/crypto_util.h"
+ #include "lib/evloop/timers.h"
++#include "lib/fs/files.h"
+ #include "lib/time/compat_time.h"
+ 
+ /* Indicate if we are shutting down. This is used so we avoid recovering a
+@@ -1099,6 +1107,334 @@ unlinked_get_or_create(const uint8_t *nonce, bool is_client)
+   return unlinked;
+ }
+ 
++/** DeltaTor extension: cached state of the ConfluxExitFile fingerprint list. */
++typedef struct conflux_exit_file_t {
++  /** Last configured path, or NULL when the feature has never been used. */
++  char *path;
++  /** Last loaded file mtime and size, used to detect updates. */
++  time_t mtime;
++  int64_t size;
++  /** Valid, unique exit identities (each a DIGEST_LEN-byte allocation). */
++  smartlist_t *digests;
++  /** Next index for round-robin selection across sets. */
++  unsigned int next_index;
++  /** Whether a load has been attempted for the current path/metadata. */
++  bool loaded;
++} conflux_exit_file_t;
++
++static conflux_exit_file_t cfx_exit_file;
++static ratelim_t cfx_exit_file_warn_limit = RATELIM_INIT(600);
++
++/** Free the cached fingerprint list but keep the path/metadata fields. */
++static void
++conflux_exit_file_clear_digests(void)
++{
++  if (cfx_exit_file.digests) {
++    SMARTLIST_FOREACH(cfx_exit_file.digests, uint8_t *, digest,
++                      tor_free(digest));
++    smartlist_free(cfx_exit_file.digests);
++    cfx_exit_file.digests = NULL;
++  }
++  cfx_exit_file.next_index = 0;
++}
++
++/** Drop all cached ConfluxExitFile state (shutdown, disable, reinit). */
++static void
++conflux_exit_file_clear_all(void)
++{
++  conflux_exit_file_clear_digests();
++  tor_free(cfx_exit_file.path);
++  cfx_exit_file.mtime = 0;
++  cfx_exit_file.size = 0;
++  cfx_exit_file.loaded = false;
++}
++
++/** Return true iff s is exactly a 40-character hexadecimal fingerprint. */
++static bool
++conflux_exit_file_is_hex(const char *s, size_t len)
++{
++  if (len != HEX_DIGEST_LEN)
++    return false;
++  for (size_t i = 0; i < len; i++) {
++    const char c = s[i];
++    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
++          (c >= 'A' && c <= 'F')))
++      return false;
++  }
++  return true;
++}
++
++/** Parse a ConfluxExitFile body into a smartlist of unique DIGEST_LEN-byte
++ * digests. Invalid and duplicate lines are skipped and counted in one log
++ * line. */
++static smartlist_t *
++conflux_exit_file_parse(const char *content, const char *path)
++{
++  smartlist_t *digests = smartlist_new();
++  digestmap_t *seen = digestmap_new();
++  int invalid = 0;
++  int duplicate = 0;
++  const char *cursor = content;
++
++  while (*cursor) {
++    const char *line_start = cursor;
++    const char *eol = strchr(cursor, '\n');
++    const size_t len = eol ? (size_t)(eol - cursor) : strlen(cursor);
++    cursor = eol ? eol + 1 : cursor + len;
++
++    /* Fingerprints are short; anything longer cannot be a valid line. */
++    if (len >= 512) {
++      invalid++;
++      continue;
++    }
++    char linebuf[512];
++    memcpy(linebuf, line_start, len);
++    linebuf[len] = '\0';
++
++    char *line = linebuf;
++    while (*line == ' ' || *line == '\t' || *line == '\r')
++      line++;
++    char *comment = strchr(line, '#');
++    if (comment)
++      *comment = '\0';
++    size_t line_len = strlen(line);
++    while (line_len > 0 &&
++           (line[line_len - 1] == ' ' || line[line_len - 1] == '\t' ||
++            line[line_len - 1] == '\r')) {
++      line[--line_len] = '\0';
++    }
++    if (line_len == 0)
++      continue;
++    if (!conflux_exit_file_is_hex(line, line_len)) {
++      invalid++;
++      continue;
++    }
++
++    uint8_t *digest = tor_malloc(DIGEST_LEN);
++    if (base16_decode((char *)digest, DIGEST_LEN, line, HEX_DIGEST_LEN)
++        != DIGEST_LEN) {
++      tor_free(digest);
++      invalid++;
++      continue;
++    }
++    if (digestmap_get(seen, (const char *)digest)) {
++      duplicate++;
++      tor_free(digest);
++      continue;
++    }
++    digestmap_set(seen, (const char *)digest, digest);
++    smartlist_add(digests, digest);
++  }
++  digestmap_free(seen, NULL);
++
++  if (invalid > 0 || duplicate > 0) {
++    log_warn(LD_CIRC, "ConfluxExitFile %s: %d valid, %d invalid, "
++             "%d duplicate entries", path, smartlist_len(digests),
++             invalid, duplicate);
++  }
++  return digests;
++}
++
++/** Refresh the cached ConfluxExitFile list when the configured path, mtime or
++ * size changed. Returns true when a non-empty list is available. */
++static bool
++conflux_exit_file_ensure_loaded(void)
++{
++  const char *path = conflux_params_get_exit_file();
++  if (!path) {
++    if (cfx_exit_file.path) {
++      log_info(LD_CIRC, "ConfluxExitFile disabled; clearing cached exits");
++      conflux_exit_file_clear_all();
++    }
++    return false;
++  }
++
++  struct stat st;
++  if (stat(path, &st) != 0) {
++    if (!cfx_exit_file.path || strcmp(cfx_exit_file.path, path) != 0) {
++      tor_free(cfx_exit_file.path);
++      cfx_exit_file.path = tor_strdup(path);
++    }
++    conflux_exit_file_clear_digests();
++    cfx_exit_file.mtime = 0;
++    cfx_exit_file.size = 0;
++    cfx_exit_file.loaded = false;
++    log_fn_ratelim(&cfx_exit_file_warn_limit, LOG_WARN, LD_CIRC,
++                   "ConfluxExitFile %s cannot be stat()ed: %s",
++                   path, strerror(errno));
++    return false;
++  }
++
++  if (cfx_exit_file.loaded && cfx_exit_file.path &&
++      strcmp(cfx_exit_file.path, path) == 0 &&
++      cfx_exit_file.mtime == st.st_mtime &&
++      cfx_exit_file.size == (int64_t)st.st_size) {
++    return cfx_exit_file.digests &&
++           smartlist_len(cfx_exit_file.digests) > 0;
++  }
++
++  if (!cfx_exit_file.path || strcmp(cfx_exit_file.path, path) != 0) {
++    tor_free(cfx_exit_file.path);
++    cfx_exit_file.path = tor_strdup(path);
++  }
++
++  if (st.st_size <= 0 || st.st_size > 1024 * 1024) {
++    conflux_exit_file_clear_digests();
++    cfx_exit_file.mtime = st.st_mtime;
++    cfx_exit_file.size = (int64_t)st.st_size;
++    cfx_exit_file.loaded = true;
++    log_fn_ratelim(&cfx_exit_file_warn_limit, LOG_WARN, LD_CIRC,
++                   "ConfluxExitFile %s has invalid size %"PRIu64,
++                   path, (uint64_t)st.st_size);
++    return false;
++  }
++
++  char *content = read_file_to_str(path, 0, NULL);
++  if (!content) {
++    conflux_exit_file_clear_digests();
++    cfx_exit_file.mtime = st.st_mtime;
++    cfx_exit_file.size = (int64_t)st.st_size;
++    cfx_exit_file.loaded = true;
++    log_fn_ratelim(&cfx_exit_file_warn_limit, LOG_WARN, LD_CIRC,
++                   "ConfluxExitFile %s could not be read", path);
++    return false;
++  }
++
++  smartlist_t *new_digests = conflux_exit_file_parse(content, path);
++  tor_free(content);
++
++  conflux_exit_file_clear_digests();
++  cfx_exit_file.digests = new_digests;
++  cfx_exit_file.mtime = st.st_mtime;
++  cfx_exit_file.size = (int64_t)st.st_size;
++  cfx_exit_file.loaded = true;
++
++  if (smartlist_len(new_digests) == 0) {
++    log_fn_ratelim(&cfx_exit_file_warn_limit, LOG_WARN, LD_CIRC,
++                   "ConfluxExitFile %s contains no valid fingerprints", path);
++    return false;
++  }
++  log_info(LD_CIRC, "ConfluxExitFile %s loaded with %d exit fingerprints",
++           path, smartlist_len(new_digests));
++  return true;
++}
++
++/** Return true iff the node is a usable conflux exit for a new set. */
++static bool
++conflux_exit_file_node_is_usable(const node_t *node)
++{
++  const or_options_t *options = get_options();
++  const int flags = CRN_NEED_DESC | CRN_NEED_UPTIME |
++                    CRN_NEED_CAPACITY | CRN_CONFLUX;
++
++  if (!node || node_is_me(node))
++    return false;
++  if (!node->is_running || !node->is_valid || !node->is_exit ||
++      node->is_bad_exit)
++    return false;
++  if (!router_can_choose_node(node, flags))
++    return false;
++  if (options) {
++    if (options->ExcludeExitNodesUnion_ &&
++        routerset_contains_node(options->ExcludeExitNodesUnion_, node))
++      return false;
++    if (options->ExcludeNodes &&
++        routerset_contains_node(options->ExcludeNodes, node))
++      return false;
++  }
++  if (node_exit_policy_rejects_all(node))
++    return false;
++  return true;
++}
++
++/** Return true iff an existing client conflux set already uses this exit. */
++static bool
++conflux_exit_file_digest_in_use(const uint8_t *digest)
++{
++  if (client_linked_pool) {
++    DIGEST256MAP_FOREACH(client_linked_pool, key, conflux_t *, cfx) {
++      if (!cfx || !cfx->legs || smartlist_len(cfx->legs) == 0)
++        continue;
++      conflux_leg_t *leg = smartlist_get(cfx->legs, 0);
++      if (!leg || !leg->circ || !CIRCUIT_IS_ORIGIN(leg->circ))
++        continue;
++      const origin_circuit_t *ocirc =
++        CONST_TO_ORIGIN_CIRCUIT(leg->circ);
++      if (!ocirc->cpath || !ocirc->cpath->prev ||
++          !ocirc->cpath->prev->extend_info)
++        continue;
++      if (tor_memeq(ocirc->cpath->prev->extend_info->identity_digest,
++                    digest, DIGEST_LEN))
++        return true;
++    } DIGEST256MAP_FOREACH_END;
++  }
++
++  if (client_unlinked_pool) {
++    DIGEST256MAP_FOREACH(client_unlinked_pool, key,
++                         unlinked_circuits_t *, unlinked) {
++      if (!unlinked)
++        continue;
++      SMARTLIST_FOREACH_BEGIN(unlinked->legs, leg_t *, leg) {
++        if (!leg || !leg->circ || !CIRCUIT_IS_ORIGIN(leg->circ))
++          continue;
++        const origin_circuit_t *ocirc =
++          CONST_TO_ORIGIN_CIRCUIT(leg->circ);
++        if (!ocirc->cpath || !ocirc->cpath->prev ||
++            !ocirc->cpath->prev->extend_info)
++          continue;
++        if (tor_memeq(ocirc->cpath->prev->extend_info->identity_digest,
++                      digest, DIGEST_LEN))
++          return true;
++      } SMARTLIST_FOREACH_END(leg);
++    } DIGEST256MAP_FOREACH_END;
++  }
++  return false;
++}
++
++/** Pick the next usable exit from ConfluxExitFile for a new conflux set.
++ * Prefers fingerprints not already used by another client set, then allows
++ * reuse if every listed exit is busy. Returns a newly allocated extend_info
++ * (caller owns and must free it) or NULL when no listed exit is usable. */
++static extend_info_t *
++conflux_exit_file_choose_exit(void)
++{
++  if (!conflux_exit_file_ensure_loaded())
++    return NULL;
++  if (!cfx_exit_file.digests)
++    return NULL;
++  const int n = smartlist_len(cfx_exit_file.digests);
++  if (n <= 0)
++    return NULL;
++
++  const unsigned int start = cfx_exit_file.next_index % (unsigned int)n;
++  for (int pass = 0; pass < 2; pass++) {
++    for (int i = 0; i < n; i++) {
++      const unsigned int idx =
++        (start + (unsigned int)i) % (unsigned int)n;
++      const uint8_t *digest = smartlist_get(cfx_exit_file.digests, idx);
++      if (!digest)
++        continue;
++      if (pass == 0 && conflux_exit_file_digest_in_use(digest))
++        continue;
++      const node_t *node = node_get_by_id((const char *)digest);
++      if (!node || !conflux_exit_file_node_is_usable(node))
++        continue;
++      extend_info_t *ei = extend_info_from_node(node, 0, true);
++      if (!ei)
++        continue;
++      cfx_exit_file.next_index = (idx + 1) % (unsigned int)n;
++      log_info(LD_CIRC, "ConfluxExitFile chose exit %s for a new conflux set",
++               node_describe(node));
++      return ei;
++    }
++  }
++
++  log_fn_ratelim(&cfx_exit_file_warn_limit, LOG_WARN, LD_CIRC,
++                 "ConfluxExitFile has %d fingerprints but none are usable "
++                 "right now", n);
++  return NULL;
++}
++
+ /**
+  * On the client side, we need to determine if there is already
+  * an exit in use for this set, and if so, use that.
+@@ -1207,9 +1543,31 @@ conflux_launch_leg(const uint8_t *nonce)
+               CIRCLAUNCH_NEED_CONFLUX;
+   unlinked_circuits_t *unlinked = NULL;
+   extend_info_t *exit = NULL;
++  bool exit_is_ours = false;
+ 
+   tor_assert(nonce);
+ 
++  /* DeltaTor: a new set picks its exit from ConfluxExitFile when configured.
++   * Existing legs keep their set's exit via get_exit_for_nonce() so all legs
++   * of one set continue to share the same exit. */
++  exit = get_exit_for_nonce(nonce);
++  if (!exit && conflux_params_get_exit_file()) {
++    extend_info_t *file_exit = conflux_exit_file_choose_exit();
++    if (file_exit) {
++      exit = file_exit;
++      exit_is_ours = true;
++    } else if (conflux_params_get_exit_file_strict()) {
++      log_fn_ratelim(&cfx_exit_file_warn_limit, LOG_WARN, LD_CIRC,
++                     "ConfluxExitFileStrict is set but no listed exit is "
++                     "usable; not launching a new conflux set");
++      return false;
++    } else {
++      log_fn_ratelim(&cfx_exit_file_warn_limit, LOG_INFO, LD_CIRC,
++                     "ConfluxExitFile has no usable exit; falling back to "
++                     "normal exit selection");
++    }
++  }
++
+   /* Get or create a new unlinked object for this leg. */
+   unlinked = unlinked_get_or_create(nonce, true);
+   tor_assert(unlinked);
+@@ -1217,11 +1575,11 @@ conflux_launch_leg(const uint8_t *nonce)
+   /* If we have an existing linked set, validate the number of leg retries
+    * before attempting the launch. */
+   if (!launch_leg_is_allowed(unlinked->cfx)) {
++    if (exit_is_ours)
++      extend_info_free(exit);
+     goto err;
+   }
+ 
+-  exit = get_exit_for_nonce(nonce);
+-
+   if (exit) {
+     log_info(LD_CIRC, "Launching conflux leg for nonce %s.", fmt_nonce(nonce));
+   } else {
+@@ -1238,6 +1596,14 @@ conflux_launch_leg(const uint8_t *nonce)
+     circuit_establish_circuit_conflux(nonce, CIRCUIT_PURPOSE_CONFLUX_UNLINKED,
+                                       exit, flags);
+ 
++  /* The exit chosen from ConfluxExitFile was allocated here and the circuit
++   * build duplicated it into the cpath; release our reference now. */
++  if (exit_is_ours) {
++    extend_info_free(exit);
++    exit = NULL;
++    exit_is_ours = false;
++  }
++
+   /* The above call to establish a circuit can send us back a closed
+    * circuit if the OOM handler closes this very circuit while in that
+    * function. OOM handler runs everytime we queue a cell on a circuit which
+@@ -3503,4 +3869,5 @@ conflux_pool_free_all(void)
+   digest256map_free(server_linked_pool, free_conflux_void_);
+   digest256map_free(client_unlinked_pool, free_unlinked_void_);
+   digest256map_free(server_unlinked_pool, free_unlinked_void_);
++  conflux_exit_file_clear_all();
+ }
