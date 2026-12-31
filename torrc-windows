@@ -101,12 +101,13 @@ ConfluxProbeLog 0
 # Actively probe every linked client conflux leg's RTT every N seconds, even
 # when the leg has no stream traffic. 0 disables active probing.
 ConfluxRttProbeInterval 5
-# Optional fast-exit list for new conflux sets: one 40-hex fingerprint per line,
-# with # comments allowed. The file is re-read when its mtime/size changes.
-# Strict 1 refuses to build a new set if no listed exit is usable; 0 falls back
-# to Tor's normal exit selection. Leave unset to keep normal exit selection.
-# ConfluxExitFile C:\path\to\fast-exits.txt
-# ConfluxExitFileStrict 0
+# Fast-exit list for new conflux sets: one 40-hex fingerprint per line, with #
+# comments allowed. The file is re-read when its mtime/size changes. Strict 1
+# refuses to build a new set if no listed exit is usable; 0 falls back to Tor's
+# normal exit selection. This path is written by DeltaTor when fast exits are
+# enabled.
+ConfluxExitFile C:/Users/X/AppData/Local/DeltaTor/fast-exits.txt
+ConfluxExitFileStrict 0
 # RTT filters apply to modes 0-3 (keep-alive streams bypass them); modes
 # 4/5/6 ignore them so every set keeps being measured.
 # ConfluxSetRttPct 25
