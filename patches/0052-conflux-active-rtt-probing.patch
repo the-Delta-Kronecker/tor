@@ -6,7 +6,7 @@ index 690c77a..2c22717 100644
  | `ConfluxProbeMinBytes` | >= 0 bytes | Minimum payload bytes sent + received in the window before a set's throughput estimate is used; below it the set counts as 0 B/s (mode 4 still explores it) (0 = 32768) |
  | `ConfluxProbeWarmupInterval` | 0-3600 s | Refresh interval of the sliding window for `ConfluxSetSelection 4`, `5` and `6`: the last `ConfluxProbeInterval` seconds are split into buckets of this length and the window is recomputed once per bucket on a timer aligned to bucket boundaries, so ranking changes even while idle (0 = one bucket covering the whole window). If the interval is not a multiple of the bucket length, the effective window is rounded down to whole buckets. |
  | `ConfluxProbeLog` | 0-3 | Diagnostics for the measured-throughput selection (4, 5 and 6): 0 = off, 1 = log the mechanism (unchanged candidate tables are collapsed to one line), 2 = log only the mechanism (suppress tor's other log lines; errors kept), 3 = quiet: only a summary line per minute |
-+| `ConfluxRttProbeInterval` | 0-3600 s | Active RTT probing interval for every linked client conflux leg. While > 0, every this many seconds each stale leg receives enough zero-length DATA probe cells (stream id 0) to force a circuit-level SENDME and refresh its RTT even when idle. 0 disables active probing. |
++| `ConfluxRttProbeInterval` | 0-3600 s | Active RTT probing interval for every linked client conflux leg. While > 0, every this many seconds each stale leg receives enough zero-length DATA probe cells (dummy stream id 0xffff) to force a circuit-level SENDME and refresh its RTT even when idle. 0 disables active probing. |
  | `ConfluxDrainPct` | 0-255 | Leg drain percent before a leg switch is allowed; 100 lets a leg be swapped as soon as its in-flight data drains |
  | `ConfluxLowExitThreshold` | 0-100 % | Exit-support ratio below which only one prebuilt set is built; 1 keeps the full ConfluxNumSets pool |
  | `ConfluxMaxOooqBytes` | >= 0 bytes | Max bytes buffered per conflux out-of-order queue before the set is closed (0 = consensus default) |
@@ -25,7 +25,7 @@ index 690c77a..2c22717 100644
 +`ConfluxRttProbeInterval` (seconds, 0 = off) enables an active prober. Every
 +interval, `conflux_rtt_probe_leg()` in `conflux.c` walks every linked client
 +leg and sends enough zero-length `RELAY_COMMAND_DATA`
-+cells with `stream_id = 0` to reach the next `sendme_inc` boundary, switching
++cells with dummy `stream_id = 0xffff` to reach the next `sendme_inc` boundary, switching
 +legs with the normal `CONFLUX_SWITCH` sequence-number machinery. The stock
 +Tor exit processes `sendme_circuit_data_received()` and
 +`sendme_circuit_consider_sending()` for DATA before dropping a zero-stream
@@ -49,7 +49,7 @@ index c1f7a68..3dbd3e1 100644
 +[[ConfluxRttProbeInterval]] **ConfluxRttProbeInterval** __NUM__::
 +    DeltaTor extension: active RTT probing interval, in seconds, for every
 +    linked client conflux leg. While greater than 0, each stale leg is sent
-+    enough zero-length DATA probe cells (stream id 0) to make the exit return
++    enough zero-length DATA probe cells (dummy stream id 0xffff) to make the exit return
 +    a circuit-level SENDME, refreshing the leg's RTT even when that leg has no
 +    stream traffic of its own. The probe preserves conflux sequence numbers
 +    and respects the congestion window. 0 disables active probing. Valid
@@ -621,7 +621,7 @@ index f6a1da2..edb1b69 100644
 +  return ret < 0 ? -1 : 0;
 +}
 +
-+/** DeltaTor extension: send a zero-length DATA cell with stream_id 0 on the
++/** DeltaTor extension: send a zero-length DATA cell with dummy stream_id 0xffff on the
 + * given already-selected conflux origin leg, bypassing conflux leg selection.
 + * Stock Tor exits send a circuit-level SENDME for DATA before dropping a
 + * zero-stream cell, which lets congestion control timestamp the round trip
@@ -633,7 +633,7 @@ index f6a1da2..edb1b69 100644
 +    return -1;
 +  }
 +  crypt_path_t *cpath_layer = conflux_get_destination_hop(circ);
-+  return relay_send_command_on_circuit_(0, circ, RELAY_COMMAND_DATA,
++  return relay_send_command_on_circuit_(0xffff, circ, RELAY_COMMAND_DATA,
 +                                        NULL, 0, cpath_layer,
 +                                        "conflux_rtt_probe", 0);
  }
@@ -647,7 +647,7 @@ index 8b549ab..604659d 100644
    relay_send_command_from_edge_((stream_id), (circ), (relay_command),   \
                                  (payload), (payload_len), (cpath_layer), \
                                  __FILE__, __LINE__)
-+/** DeltaTor extension: send a zero-length DATA cell with stream_id 0 on a
++/** DeltaTor extension: send a zero-length DATA cell with dummy stream_id 0xffff on a
 + * specific already-linked conflux leg circuit, bypassing conflux leg
 + * selection (the caller has already switched/validated the leg). Returns 1 if
 + * the cell was queued, 0 if it was dropped, -1 on error. Used by the active
