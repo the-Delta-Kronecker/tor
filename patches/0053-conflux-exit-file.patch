@@ -155,7 +155,7 @@ index 894b112..3c088a5 100644
  uint8_t conflux_params_get_send_pct(void);
  uint32_t conflux_params_get_max_oooq(void);
 diff --git a/src/core/or/conflux_pool.c b/src/core/or/conflux_pool.c
-index 1baca71..f70315d 100644
+index 1baca71..178dfb2 100644
 --- a/src/core/or/conflux_pool.c
 +++ b/src/core/or/conflux_pool.c
 @@ -11,6 +11,8 @@
@@ -193,7 +193,7 @@ index 1baca71..f70315d 100644
  #include "lib/time/compat_time.h"
  
  /* Indicate if we are shutting down. This is used so we avoid recovering a
-@@ -1099,6 +1107,334 @@ unlinked_get_or_create(const uint8_t *nonce, bool is_client)
+@@ -1099,6 +1107,345 @@ unlinked_get_or_create(const uint8_t *nonce, bool is_client)
    return unlinked;
  }
  
@@ -525,10 +525,21 @@ index 1baca71..f70315d 100644
 +  return NULL;
 +}
 +
++#ifdef TOR_UNIT_TESTS
++/** Test-only access to the ConfluxExitFile parser. Returns unique,
++ * DIGEST_LEN-byte digests; the caller frees each element and the smartlist. */
++smartlist_t *
++conflux_exit_file_parse_for_test(const char *content)
++{
++  tor_assert(content);
++  return conflux_exit_file_parse(content, "<test>");
++}
++#endif
++
  /**
   * On the client side, we need to determine if there is already
   * an exit in use for this set, and if so, use that.
-@@ -1207,9 +1543,31 @@ conflux_launch_leg(const uint8_t *nonce)
+@@ -1207,9 +1554,31 @@ conflux_launch_leg(const uint8_t *nonce)
                CIRCLAUNCH_NEED_CONFLUX;
    unlinked_circuits_t *unlinked = NULL;
    extend_info_t *exit = NULL;
@@ -560,7 +571,7 @@ index 1baca71..f70315d 100644
    /* Get or create a new unlinked object for this leg. */
    unlinked = unlinked_get_or_create(nonce, true);
    tor_assert(unlinked);
-@@ -1217,11 +1575,11 @@ conflux_launch_leg(const uint8_t *nonce)
+@@ -1217,11 +1586,11 @@ conflux_launch_leg(const uint8_t *nonce)
    /* If we have an existing linked set, validate the number of leg retries
     * before attempting the launch. */
    if (!launch_leg_is_allowed(unlinked->cfx)) {
@@ -574,7 +585,7 @@ index 1baca71..f70315d 100644
    if (exit) {
      log_info(LD_CIRC, "Launching conflux leg for nonce %s.", fmt_nonce(nonce));
    } else {
-@@ -1238,6 +1596,14 @@ conflux_launch_leg(const uint8_t *nonce)
+@@ -1238,6 +1607,14 @@ conflux_launch_leg(const uint8_t *nonce)
      circuit_establish_circuit_conflux(nonce, CIRCUIT_PURPOSE_CONFLUX_UNLINKED,
                                        exit, flags);
  
@@ -589,9 +600,72 @@ index 1baca71..f70315d 100644
    /* The above call to establish a circuit can send us back a closed
     * circuit if the OOM handler closes this very circuit while in that
     * function. OOM handler runs everytime we queue a cell on a circuit which
-@@ -3503,4 +3869,5 @@ conflux_pool_free_all(void)
+@@ -3503,4 +3880,5 @@ conflux_pool_free_all(void)
    digest256map_free(server_linked_pool, free_conflux_void_);
    digest256map_free(client_unlinked_pool, free_unlinked_void_);
    digest256map_free(server_unlinked_pool, free_unlinked_void_);
 +  conflux_exit_file_clear_all();
  }
+diff --git a/src/core/or/conflux_pool.h b/src/core/or/conflux_pool.h
+index 2957ab2..fe34475 100644
+--- a/src/core/or/conflux_pool.h
++++ b/src/core/or/conflux_pool.h
+@@ -51,6 +51,7 @@ void conflux_log_set(int loglevel, const conflux_t *cfx, bool is_client);
+ 
+ #ifdef TOR_UNIT_TESTS
+ bool launch_new_set(int num_legs);
++smartlist_t *conflux_exit_file_parse_for_test(const char *content);
+ void conflux_clear_shutdown(void);
+ digest256map_t *get_linked_pool(bool is_client);
+ digest256map_t *get_unlinked_pool(bool is_client);
+diff --git a/src/test/test_conflux_pool.c b/src/test/test_conflux_pool.c
+index ee7636a..8efa9f3 100644
+--- a/src/test/test_conflux_pool.c
++++ b/src/test/test_conflux_pool.c
+@@ -2009,9 +2009,46 @@ test_conflux_payload_accounting(void *arg)
+   ;
+ }
+ 
++static void
++test_conflux_exit_file_parse(void *arg)
++{
++  smartlist_t *sl = NULL;
++  (void)arg;
++
++  const char *content =
++    "# comment line\n"
++    "\n"
++    "  AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA  # trailing comment\n"
++    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"
++    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n"
++    "not-a-fingerprint\n"
++    "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC\n";
++
++  sl = conflux_exit_file_parse_for_test(content);
++  tt_assert(sl);
++  tt_int_op(smartlist_len(sl), OP_EQ, 3);
++
++  const uint8_t *d0 = smartlist_get(sl, 0);
++  const uint8_t *d1 = smartlist_get(sl, 1);
++  const uint8_t *d2 = smartlist_get(sl, 2);
++  tt_assert(d0 && d1 && d2);
++  tt_int_op(d0[0], OP_EQ, 0xaa);
++  tt_int_op(d0[DIGEST_LEN - 1], OP_EQ, 0xaa);
++  tt_int_op(d1[0], OP_EQ, 0xbb);
++  tt_int_op(d2[0], OP_EQ, 0xcc);
++
++ done:
++  if (sl) {
++    SMARTLIST_FOREACH(sl, uint8_t *, digest, tor_free(digest));
++    smartlist_free(sl);
++  }
++}
++
+ struct testcase_t conflux_pool_tests[] = {
+   { "payload_accounting", test_conflux_payload_accounting,
+     TT_FORK, NULL, NULL },
++  { "exit_file_parse", test_conflux_exit_file_parse,
++    TT_FORK, NULL, NULL },
+   { "cross_cancel_channel", test_conflux_cross_cancel_channel,
+     TT_FORK, &helper_pubsub_setup, NULL },
+   { "measurement_cleanup", test_conflux_measurement_cleanup,
