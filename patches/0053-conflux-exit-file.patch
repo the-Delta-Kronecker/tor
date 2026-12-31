@@ -155,7 +155,7 @@ index 894b112..3c088a5 100644
  uint8_t conflux_params_get_send_pct(void);
  uint32_t conflux_params_get_max_oooq(void);
 diff --git a/src/core/or/conflux_pool.c b/src/core/or/conflux_pool.c
-index 1baca71..178dfb2 100644
+index 1baca71..bd254f5 100644
 --- a/src/core/or/conflux_pool.c
 +++ b/src/core/or/conflux_pool.c
 @@ -11,6 +11,8 @@
@@ -175,10 +175,11 @@ index 1baca71..178dfb2 100644
  #include "core/or/conflux.h"
  #include "core/or/conflux_cell.h"
  #include "trunnel/conflux.h"
-@@ -37,12 +40,17 @@
+@@ -37,12 +40,18 @@
  #include "core/or/conflux_st.h"
  
  #include "feature/nodelist/nodelist.h"
++#include "feature/nodelist/node_st.h"
 +#include "feature/nodelist/node_select.h"
 +#include "feature/nodelist/routerlist.h"
 +#include "feature/nodelist/routerset.h"
@@ -193,7 +194,7 @@ index 1baca71..178dfb2 100644
  #include "lib/time/compat_time.h"
  
  /* Indicate if we are shutting down. This is used so we avoid recovering a
-@@ -1099,6 +1107,345 @@ unlinked_get_or_create(const uint8_t *nonce, bool is_client)
+@@ -1099,6 +1108,345 @@ unlinked_get_or_create(const uint8_t *nonce, bool is_client)
    return unlinked;
  }
  
@@ -539,7 +540,7 @@ index 1baca71..178dfb2 100644
  /**
   * On the client side, we need to determine if there is already
   * an exit in use for this set, and if so, use that.
-@@ -1207,9 +1554,31 @@ conflux_launch_leg(const uint8_t *nonce)
+@@ -1207,9 +1555,31 @@ conflux_launch_leg(const uint8_t *nonce)
                CIRCLAUNCH_NEED_CONFLUX;
    unlinked_circuits_t *unlinked = NULL;
    extend_info_t *exit = NULL;
@@ -571,7 +572,7 @@ index 1baca71..178dfb2 100644
    /* Get or create a new unlinked object for this leg. */
    unlinked = unlinked_get_or_create(nonce, true);
    tor_assert(unlinked);
-@@ -1217,11 +1586,11 @@ conflux_launch_leg(const uint8_t *nonce)
+@@ -1217,11 +1587,11 @@ conflux_launch_leg(const uint8_t *nonce)
    /* If we have an existing linked set, validate the number of leg retries
     * before attempting the launch. */
    if (!launch_leg_is_allowed(unlinked->cfx)) {
@@ -585,7 +586,7 @@ index 1baca71..178dfb2 100644
    if (exit) {
      log_info(LD_CIRC, "Launching conflux leg for nonce %s.", fmt_nonce(nonce));
    } else {
-@@ -1238,6 +1607,14 @@ conflux_launch_leg(const uint8_t *nonce)
+@@ -1238,6 +1608,14 @@ conflux_launch_leg(const uint8_t *nonce)
      circuit_establish_circuit_conflux(nonce, CIRCUIT_PURPOSE_CONFLUX_UNLINKED,
                                        exit, flags);
  
@@ -600,7 +601,7 @@ index 1baca71..178dfb2 100644
    /* The above call to establish a circuit can send us back a closed
     * circuit if the OOM handler closes this very circuit while in that
     * function. OOM handler runs everytime we queue a cell on a circuit which
-@@ -3503,4 +3880,5 @@ conflux_pool_free_all(void)
+@@ -3503,4 +3881,5 @@ conflux_pool_free_all(void)
    digest256map_free(server_linked_pool, free_conflux_void_);
    digest256map_free(client_unlinked_pool, free_unlinked_void_);
    digest256map_free(server_unlinked_pool, free_unlinked_void_);
