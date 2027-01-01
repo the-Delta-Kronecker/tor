@@ -61,7 +61,7 @@ jobs:
           curl -fsSL -o work/openssl.tar.gz https://github.com/openssl/openssl/releases/download/openssl-3.0.16/openssl-3.0.16.tar.gz
           tar -C work -xzf work/openssl.tar.gz
           ( cd work/openssl-3.0.16
-            ./Configure linux-x86_64 --prefix="$DEPS" --openssldir="$DEPS/ssl" no-shared no-tests
+            ./Configure linux-x86_64 --prefix="$DEPS" --libdir=lib --openssldir="$DEPS/ssl" no-shared no-tests
             make -j"$(nproc)"
             make install_sw )
 
