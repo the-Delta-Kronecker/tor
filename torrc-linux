@@ -75,9 +75,9 @@ SocksTimeout 120
 # ConfluxProbeInterval is the measurement window length: larger values smooth
 # over longer history, smaller values adapt faster. Measurement reuses the
 # traffic you already send; it adds no extra downloads.
-ConfluxNumSets 32
-ConfluxNumLinkedSets 32
-ConfluxNumLegs 4
+ConfluxNumSets 4
+ConfluxNumLinkedSets 4
+ConfluxNumLegs 2
 ConfluxSetSelection 4
 ConfluxProbeInterval 180
 # Refresh the sliding window every N seconds (the last ConfluxProbeInterval
@@ -102,7 +102,7 @@ ConfluxMaxOooqBytes 33554432
 ConfluxProbeLog 0
 # Actively probe every linked client conflux leg's RTT every N seconds, even
 # when the leg has no stream traffic. 0 disables active probing.
-ConfluxRttProbeInterval 5
+ConfluxRttProbeInterval 60
 # Fast-exit list for new conflux sets: one 40-hex fingerprint per line, with #
 # comments allowed. The file is re-read when its mtime/size changes. Strict 1
 # refuses to build a new set if no listed exit is usable; 0 falls back to Tor's
