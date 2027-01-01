@@ -6,8 +6,9 @@ This repository is **patches-only**. The pristine tor source lives in `tor-src/`
 
 - **Windows build** (`windows-build.yml`) — MSYS2/UCRT64
 - **Android build** (`android-build.yml`) — NDK cross-build
+- **Linux build** (`linux-build.yml`) - Ubuntu x86_64 (static binary)
 
-Ready-made configurations: [`torrc-windows`](torrc-windows) and [`torrc-android`](torrc-android). Full change history and design notes for each patch are in `doc/DELTATOR-CHANGES.md` inside the patched tree; prose documentation for every option is in `doc/man/tor.1.txt`.
+Ready-made configurations: [`torrc-windows`](torrc-windows), [`torrc-android`](torrc-android) and [`torrc-linux`](torrc-linux). Full change history and design notes for each patch are in `doc/DELTATOR-CHANGES.md` inside the patched tree; prose documentation for every option is in `doc/man/tor.1.txt`.
 
 ---
 

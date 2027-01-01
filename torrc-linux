@@ -1,0 +1,190 @@
+SocksPolicy accept 127.0.0.1
+SocksPolicy reject *
+
+GeoIPFile data/geoip
+GeoIPv6File data/geoipv6
+
+CircuitPadding 0
+ConnectionPadding 0
+UseMicrodescriptors 1
+
+DormantOnFirstStartup 0
+DormantCanceledByStartup 1
+LearnCircuitBuildTimeout 1
+MaxCircuitDirtiness 1800
+NumEntryGuards 10
+NumDirectoryGuards 6
+KeepalivePeriod 3600
+ClientUseIPv6 1
+
+ClientBootstrapConsensusAuthorityDownloadInitialDelay 0
+ClientBootstrapConsensusFallbackDownloadInitialDelay 0
+ClientBootstrapConsensusAuthorityOnlyDownloadInitialDelay 0
+ClientBootstrapConsensusMaxInProgressTries 10
+
+FetchDirInfoEarly 1
+FetchDirInfoExtraEarly 1
+
+PathsNeededToBuildCircuits 0.25
+
+# Pluggable transports are not bundled in the core release. If lyrebird is
+# installed, for example:
+#   ClientTransportPlugin obfs4,webtunnel exec /usr/bin/lyrebird obfs4,webtunnel
+#   UseBridges 1
+#   Bridge obfs4 ...
+
+DataDirectory data
+DisableDebuggerAttachment 1
+AvoidDiskWrites 1
+SafeLogging 1
+
+ConfluxEnabled 1
+ConfluxClientUX throughput
+
+SocksPort 127.0.0.1:9050
+# Dedicated keep-alive port expected by the conflux keep-alive logic.
+SocksPort 127.0.0.1:9052 NoIsolateSOCKSAuth
+
+CircuitsAvailableTimeout 4320
+CircuitStreamTimeout 60
+CircuitBuildTimeout 40
+NumPrimaryGuards 15
+# KISTLite first: it is the scheduler the client actually gets on Windows and it
+# paces writes across the Conflux legs. KIST only where the kernel exposes usable
+# TCP_INFO; Vanilla (no batching) is the last resort.
+Schedulers KISTLite,KIST,Vanilla
+MaxClientCircuitsPending 256
+CircuitPriorityHalflife 5
+SocksTimeout 120
+
+# Keep a pool of ready conflux sets. ConfluxSetSelection 4 measures each set's
+# real payload speed (sent + received bytes) and spreads new streams in
+# proportion to it. While any set has no usable measurement, 50% of new streams
+# go to the least-used set so every set gets sampled; once all sets are
+# measured, a 15% exploration share keeps slow sets sampled and the remaining
+# streams are proportional to measured throughput. The measurement is a sliding
+# window: a set's speed is the bytes it exchanged in the last
+# ConfluxProbeInterval seconds, so old traffic fades out. A set must move at
+# least ConfluxProbeMinBytes in the window or it counts as 0 B/s. Modes 4/5/6
+# ignore the RTT filters below (they still apply in modes 0-3). Mode 5 uses
+# the same measurement but sends every new stream to the
+# fastest set instead, with no exploration, so only that set keeps getting
+# traffic (until it fades out). Mode 6 is the hybrid: it behaves exactly like
+# mode 4 until every set's window is full, then exactly like mode 5 (fastest
+# set only).
+# ConfluxProbeInterval is the measurement window length: larger values smooth
+# over longer history, smaller values adapt faster. Measurement reuses the
+# traffic you already send; it adds no extra downloads.
+ConfluxNumSets 32
+ConfluxNumLinkedSets 32
+ConfluxNumLegs 4
+ConfluxSetSelection 4
+ConfluxProbeInterval 180
+# Refresh the sliding window every N seconds (the last ConfluxProbeInterval
+# seconds are split into buckets of this length) so the weights/ranking react
+# this fast. Smaller = faster but noisier. 0 = one bucket covering the whole
+# window.
+ConfluxProbeWarmupInterval 5
+ConfluxProbeMinBytes 8192
+# Per-set out-of-order queue cap. 32 MiB is well above the maximum normal
+# in-flight data for 4 legs (even at the slow-start cwnd cap) while bounding
+# worst-case memory; above this a set is closed instead of queuing forever.
+ConfluxMaxOooqBytes 33554432
+# Diagnostics for the measured-throughput mechanism: 0 = off (normal use),
+# 1 = log every measurement window, per-set throughput, candidate weight and the
+# chosen set alongside tor's own logs, 2 = log only those lines and suppress all
+# other tor log lines (errors are still shown), 3 = quiet: only a line when a
+# set's window opens plus a one-line summary per minute, with tor's other lines
+# suppressed as in level 2. Levels 1 and 2 print a candidate table only when it
+# changes. The lines use the "confluxmthr" domain; to write them to their own
+# file, use a target such as:
+#   Log [confluxmthr]notice file conflux-probe.log
+ConfluxProbeLog 0
+# Actively probe every linked client conflux leg's RTT every N seconds, even
+# when the leg has no stream traffic. 0 disables active probing.
+ConfluxRttProbeInterval 5
+# Fast-exit list for new conflux sets: one 40-hex fingerprint per line, with #
+# comments allowed. The file is re-read when its mtime/size changes. Strict 1
+# refuses to build a new set if no listed exit is usable; 0 falls back to Tor's
+# normal exit selection. This path is written by DeltaTor when fast exits are
+# enabled.
+ConfluxExitFile fast-exits.txt
+ConfluxExitFileStrict 0
+# RTT filters apply to modes 0-3 (keep-alive streams bypass them); modes
+# 4/5/6 ignore them so every set keeps being measured.
+# ConfluxSetRttPct 25
+# With more than two legs per set (ConfluxNumLegs above), upstream's conflux
+# scheduler wants cfx_drain_pct 100 so a leg can be switched away from as soon
+# as its in-flight data drains; otherwise switching is blocked.
+ConfluxDrainPct 255
+# Keep the full prebuilt-set pool even though conflux Exits are a minority:
+# by default tor builds a single prebuilt set when under 60% of Exits support
+# conflux, which caps parallelism.
+ConfluxLowExitThreshold 1
+
+# DeltaTor speed tuning: buffers. Keep more cells queued per circuit and per OR
+# connection so high-latency links stay busy instead of going idle between
+# scheduler runs (costs memory).
+CircuitCellQueueHigh 1000
+# Resume stream reading at 256/1000 instead of waiting until almost empty, so
+# a blocked circuit stays continuously fed rather than draining in bursts.
+CircuitCellQueueLow 256
+OrConnHighWater 262144
+# Resume OR-connection writes earlier (64 KiB) to keep the socket busy without
+# increasing the high-water memory ceiling.
+OrConnLowWater 65536
+
+# DeltaTor speed tuning: congestion window. Start with a bigger window, grow it
+# faster and never let it collapse, so uploads ramp up sooner.
+CongestionControlCwndInit 300
+CongestionControlCwndInc 2
+CongestionControlCwndIncPctSs 300
+CongestionControlCwndIncRate 62
+CongestionControlCwndMin 300
+
+# DeltaTor speed tuning: start bandwidth (BDP) estimation sooner and smooth it
+# with more congestion windows of acks so the estimate reacts faster.
+CongestionControlBweMin 1
+CongestionControlEwmaCwndPct 70
+CongestionControlEwmaMax 15
+
+# DeltaTor speed tuning: let the client buffer more downloaded data before
+# pausing a stream, which helps bulk download throughput, and re-open the flow
+# after smaller drain-rate improvements.
+CongestionControlXoffClient 1000
+CongestionControlXonChangePct 15
+
+# DeltaTor speed tuning: send the first application data optimistically with the
+# circuit-create/SOCKS-connect request, saving a round trip per stream.
+OptimisticData 1
+
+# DeltaTor speed tuning: allow more in-flight data to sit in the kernel socket
+# buffer (5 congestion windows instead of 2).
+KISTSockBufSizeFactor 4.0
+
+# --- DeltaTor phase 1: code-patch options ---
+# Vegas congestion-control thresholds on exit circuits. Larger alpha/beta/gamma
+# let the window grow further before backing off, raising throughput at the cost
+# of queueing (bufferbloat) and memory. 0 = consensus default.
+CongestionControlVegasAlphaExit 230
+CongestionControlVegasBetaExit 300
+CongestionControlVegasGammaExit 230
+CongestionControlVegasDeltaExit 380
+# Keep the faster RFC3742 slow-start growth up to 1200 cells instead of the
+# consensus 600 before limiting it, then hard-cap at 8192.
+CongestionControlVegasSsCapExit 1200
+CongestionControlVegasSsMax 8192
+CongestionControlVegasCwndFullMinPct 20
+CongestionControlVegasCwndFullGap 8
+# Give up on an unlinked leg later so sets complete more reliably.
+ConfluxMaxUnlinkedLegRetry 5
+# Queue more circuit-build crypto tasks per CPU so the set pool fills faster.
+MaxPendingTasksPerCPU 128
+# Request consensus diffs for older consensuses => smaller directory fetches.
+DirConsensusDiffMaxAge 168
+
+# --- DeltaTor phase 1: onion + guard ---
+HsDirSpreadFetch 6
+HsIntroNumExtra 2
+GuardMaxSampleSize 1200
+GuardMinFilteredSampleSize 30
